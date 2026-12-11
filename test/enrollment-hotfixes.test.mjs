@@ -7,7 +7,8 @@ import crypto from "node:crypto";
 import { spawnSync } from "node:child_process";
 import * as flock from "../flock.mjs";
 import * as bridge from "../bridge.mjs";
-import { enrollV3Device, createV3FlockInvite } from "../bootstrap-server.mjs";
+import { enrollV3Device, createV3FlockInvite, updateV3FlockScopes, syncV3DeviceMemberships,
+  kickV3FlockMember, createBootstrapServer } from "../bootstrap-server.mjs";
 
 const entrypoints = [["flock.mjs", flock], ["bridge.mjs", bridge]];
 const owner = {
@@ -33,6 +34,133 @@ function enroll(storePath, changes = {}) {
   return enrollV3Device({ ...owner, publicKey: keys.publicKey, ...changes },
     { storePath, connectionString: "" });
 }
+
+test("shared flock scope policy is owner-only, preserves membership and vouchers, and never auto-adds machines", async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "flock-scopes-"));
+  const storePath = path.join(directory, "server.json");
+  try {
+    await enroll(storePath, { scope: "work" });
+    await enroll(storePath, { machineId: "REMOVED-PC", deviceId: "removed", scope: "work" });
+    const pending = await invite(storePath, "demo-owner/team", { allowedScopes: ["work"],
+      invitedUser: "alice", invitedGitHubUserId: 2002, maxDevices: 1 });
+    await kickV3FlockMember({ callerGitHubUser: owner.githubUser, callerGitHubUserId: 1001,
+      flockId: "demo-owner/team", targetMachineId: "REMOVED-PC" }, { storePath, connectionString: "" });
+    await enroll(storePath, { machineId: "PERSONAL-PC", deviceId: "personal", scope: "personal" });
+    const before = JSON.parse(fs.readFileSync(storePath, "utf8"));
+    const request = { callerGitHubUser: owner.githubUser, callerGitHubUserId: 1001,
+      flockId: "demo-owner/team", allowedScopes: ["personal", "work"] };
+    for (const principal of [
+      { callerGitHubUser: "alice", callerGitHubUserId: 2002 },
+      { callerGitHubUser: owner.githubUser, callerGitHubUserId: 9999 },
+      { callerGitHubUser: "erjadi", callerGitHubUserId: 3003 },
+    ]) await assert.rejects(updateV3FlockScopes({ ...request, ...principal }, { storePath }),
+      { statusCode: 403 });
+    for (const scopes of [[], ["private"], "personal,work", null]) {
+      await assert.rejects(updateV3FlockScopes({ ...request, allowedScopes: scopes }, { storePath }),
+        { statusCode: 400 });
+    }
+    await assert.rejects(updateV3FlockScopes({ ...request, flockId: "demo-owner/work" }, { storePath }),
+      { statusCode: 400 });
+    await assert.rejects(updateV3FlockScopes({ ...request, allowedScopes: ["personal"] }, { storePath }),
+      { statusCode: 409 });
+    assert.deepEqual(JSON.parse(fs.readFileSync(storePath, "utf8")), before);
+    const updated = await updateV3FlockScopes(request, { storePath });
+    assert.equal(updated.rosterEpoch, before.flocks[request.flockId].rosterEpoch + 1);
+    assert.equal((await updateV3FlockScopes(request, { storePath })).changed, false);
+    let after = JSON.parse(fs.readFileSync(storePath, "utf8"));
+    const expected = structuredClone(before);
+    Object.assign(expected.flocks[request.flockId], { allowedScopes: ["personal", "work"],
+      ownerMembershipMode: "explicit", rosterEpoch: updated.rosterEpoch });
+    expected.updatedAt = after.updatedAt;
+    assert.deepEqual(after, expected);
+    await assert.rejects(invite(storePath, request.flockId, { allowedScopes: ["work"] }),
+      { statusCode: 409 });
+    await syncV3DeviceMemberships({ githubUser: owner.githubUser, githubUserId: 1001,
+      deviceId: owner.deviceId }, { storePath });
+    await enroll(storePath, { machineId: "PERSONAL-PC", deviceId: "personal", scope: "personal" });
+    after = JSON.parse(fs.readFileSync(storePath, "utf8"));
+    assert.deepEqual(Object.keys(after.flocks[request.flockId].members),
+      Object.keys(before.flocks[request.flockId].members));
+    const result = await enroll(storePath, { githubUser: "alice", githubUserId: 2002,
+      deviceId: "alice-new", machineId: "ALICE-NEW", scope: "personal",
+      enrollmentJson: pending.enrollmentJson });
+    assert.equal(result.enrolledFlocks.find((f) => f.flockId === request.flockId).allowedScopes.length, 2);
+    const ownerInvite = await invite(storePath, request.flockId, { allowedScopes: ["personal", "work"] });
+    const joined = await enroll(storePath, { deviceId: "personal", machineId: "PERSONAL-PC",
+      scope: "personal", enrollmentJson: ownerInvite.enrollmentJson });
+    assert.equal(joined.enrolledFlocks.find((f) => f.flockId === request.flockId).trustTier, "owner");
+    const final = JSON.parse(fs.readFileSync(storePath, "utf8")).flocks[request.flockId];
+    assert.ok(final.removedMachines["demo-owner:removed-pc"]);
+    assert.ok(!Object.values(final.members).some((m) => m.machineId === "REMOVED-PC"));
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("scope HTTP endpoint uses authenticated identity rather than body-supplied owner", async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "flock-scopes-http-"));
+  const storePath = path.join(directory, "server.json");
+  const server = createBootstrapServer({ v3StorePath: storePath,
+    membersPath: path.join(directory, "members.json"),
+    apiGet: async (route, token) => ({ statusCode: 200, body: route === "/user"
+      ? { login: token === "owner" ? owner.githubUser : "alice", id: token === "owner" ? 1001 : 2002 }
+      : { full_name: "erjadi/copilot-flock", permissions: { push: true } } }),
+  });
+  try {
+    await invite(storePath, "demo-owner/team", { allowedScopes: ["work"] });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const url = `http://127.0.0.1:${server.address().port}/api/v3/flocks/scopes`;
+    const body = JSON.stringify({ flockId: "demo-owner/team", allowedScopes: ["personal", "work"],
+      callerGitHubUser: owner.githubUser, callerGitHubUserId: 1001 });
+    const headers = { "content-type": "application/json", authorization: "Bearer alice" };
+    assert.equal((await fetch(url, { method: "POST", headers, body })).status, 403);
+    headers.authorization = "Bearer owner";
+    const response = await fetch(url, { method: "POST", headers, body });
+    assert.equal(response.status, 200);
+    assert.deepEqual((await response.json()).allowedScopes, ["personal", "work"]);
+    await enroll(storePath, { scope: "work" });
+    const timestamp = new Date().toISOString();
+    const digest = crypto.createHash("sha256").update(body).digest("hex");
+    const signature = crypto.sign(null,
+      Buffer.from(`http|v3|POST|/api/v3/flocks/scopes|${digest}|${owner.deviceId}|${timestamp}`),
+      keys.privateKey).toString("base64");
+    const deviceHeaders = { "content-type": "application/json",
+      "x-flock-device-id": owner.deviceId, "x-flock-timestamp": timestamp, "x-flock-signature": signature };
+    const signed = await fetch(url, { method: "POST", headers: deviceHeaders, body });
+    assert.equal(signed.status, 200);
+    assert.equal((await signed.json()).changed, false);
+    assert.equal((await fetch(url, { method: "POST", headers: deviceHeaders,
+      body: body.replace('"personal","work"', '"work"') })).status, 401);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("both clients forward explicit scopes and keep omitted invite scopes omitted", async () => {
+  for (const [filename] of entrypoints) {
+    const source = fs.readFileSync(new URL(`../${filename}`, import.meta.url), "utf8");
+    const start = source.indexOf('  if (name === "invite_to_flock") {');
+    const end = source.indexOf('  if (name === "enroll_from_invite_json") {', start);
+    const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+    const run = new AsyncFunction("name", "cfg", "args", "callBootstrapV3Endpoint", source.slice(start, end));
+    const requests = [];
+    const call = (_cfg, route, request) => { requests.push({ route, ...request }); return { ok: true }; };
+    await run("invite_to_flock", {}, { target: "demo-owner/team", github_user: "alice" }, call);
+    assert.ok(!Object.hasOwn(requests.at(-1).body, "allowedScopes"));
+    await run("invite_to_flock", {}, { target: "demo-owner/team", github_user: "alice",
+      allowed_scopes: ["personal", "work"] }, call);
+    assert.deepEqual(requests.at(-1).body.allowedScopes, ["personal", "work"]);
+    await run("update_flock_scopes", {}, { flock: "demo-owner/team",
+      allowed_scopes: ["personal", "work"] }, call);
+    assert.deepEqual(requests.at(-1), { route: "/flocks/scopes", method: "POST",
+      body: { flockId: "demo-owner/team", allowedScopes: ["personal", "work"] } });
+    await assert.rejects(run("update_flock_scopes", { protocol: "broker-free-v34" }, {}, call),
+      /only by the legacy/);
+    await assert.rejects(run("update_flock_scopes", {}, {}, () => ({ ok: false, error: "owner denied" })),
+      /owner denied/);
+  }
+});
 
 test("v3 hotfix broker self-invites preserve fresh owner authority and deduplicate voucher order", async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "flock-enroll-server-"));

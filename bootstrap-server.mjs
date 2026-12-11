@@ -835,7 +835,8 @@ function activeSignalRTargetUserIds(flock, now = Date.now()) {
 
 function addOwnerMachinesToSharedFlock(store, flock, ownerGitHubUser, now = Date.now()) {
   const cleanOwner = String(ownerGitHubUser || "").trim().toLowerCase();
-  if (!cleanOwner || !flock || ["owner_root", "owner_scope"].includes(flock.flockType)) return false;
+  if (!cleanOwner || !flock || flock.ownerMembershipMode === "explicit" ||
+      ["owner_root", "owner_scope"].includes(flock.flockType)) return false;
   let changed = false;
   for (const source of Object.values(store.flocks || {})) {
     if (
@@ -849,6 +850,7 @@ function addOwnerMachinesToSharedFlock(store, flock, ownerGitHubUser, now = Date
     for (const [memberKey, member] of Object.entries(source.members || {})) {
       if (
         !member ||
+        isPrincipalRevokedInFlock(flock, member) ||
         String(member.githubUser || "").toLowerCase() !== cleanOwner ||
         (member.membershipExpiresAtMs && Number(member.membershipExpiresAtMs) <= now) ||
         (Array.isArray(flock.allowedScopes) &&
@@ -1132,6 +1134,8 @@ export async function enrollV3Device(
         ownedFlock &&
         !["owner_root", "owner_scope"].includes(ownedFlock.flockType) &&
         !ownedFlock.targetMachineId &&
+        (ownedFlock.ownerMembershipMode !== "explicit" || ownedFlock.members?.[peerId]) &&
+        !isPrincipalRevokedInFlock(ownedFlock, { githubUser: cleanUser, githubUserId: numUserId, peerId, deviceId: cleanDevice }) &&
         String(ownedFlock.ownerGitHubUser || "").toLowerCase() === cleanUser &&
         (!ownedFlock.ownerGitHubUserId || Number(ownedFlock.ownerGitHubUserId) === numUserId) &&
         (!Array.isArray(ownedFlock.allowedScopes) ||
@@ -1293,19 +1297,20 @@ export async function enrollV3Device(
           err.statusCode = 403;
           throw err;
         }
-        const isAuthenticatedBuiltInOwner =
+        const isAuthenticatedFlockOwner =
           numUserId > 0 &&
           !targetFlock.targetMachineId &&
-          (targetFlock.flockType === "owner_root" || targetFlock.flockType === "owner_scope") &&
+          (targetFlock.flockType === "owner_root" || targetFlock.flockType === "owner_scope" ||
+            targetFlock.ownerMembershipMode === "explicit") &&
           targetFlock.ownerGitHubUser === cleanUser &&
           (!targetFlock.ownerGitHubUserId || Number(targetFlock.ownerGitHubUserId) === numUserId);
         const existingOwnerMember =
-          isAuthenticatedBuiltInOwner &&
+          isAuthenticatedFlockOwner &&
           targetFlock.members?.[peerId]?.trustTier === "owner" &&
           Number(targetFlock.members?.[peerId]?.githubUserId) === numUserId;
         const previous = targetFlocksToJoin.get(targetFlock.flockId);
-        // Only the authenticated principal's built-ins confer owner authority; never downgrade them via lower-role vouchers.
-        if (previous?.trustTier === "owner" || isAuthenticatedBuiltInOwner || existingOwnerMember) {
+        // Only authenticated ownership confers owner authority; vouchers cannot promote another principal.
+        if (previous?.trustTier === "owner" || isAuthenticatedFlockOwner || existingOwnerMember) {
           targetFlocksToJoin.set(targetFlock.flockId, {
             flock: targetFlock,
             trustTier: "owner",
@@ -1597,6 +1602,62 @@ export async function refreshV3FlockToken(
   });
 }
 
+function validateFlockScopes(scopes) {
+  if (!Array.isArray(scopes) || scopes.length === 0 ||
+      scopes.some((scope) => scope !== "personal" && scope !== "work")) {
+    const err = new Error("allowedScopes must be a non-empty array containing only personal and work");
+    err.statusCode = 400;
+    throw err;
+  }
+  return [...new Set(scopes)].sort();
+}
+
+export async function updateV3FlockScopes(
+  { callerGitHubUser, callerGitHubUserId, flockId, allowedScopes },
+  { storePath = V3_FLOCKS_PATH } = {}
+) {
+  const parsed = parseFlockAddress(flockId, callerGitHubUser);
+  const scopes = validateFlockScopes(allowedScopes);
+  return withFlockStoreLock(async () => {
+    const store = loadV3FlockStore(storePath);
+    const flock = store.flocks[parsed.flockId];
+    if (!flock) {
+      const err = new Error(`Flock "${parsed.flockId}" not found`);
+      err.statusCode = 404;
+      throw err;
+    }
+    if (!Number.isSafeInteger(Number(callerGitHubUserId)) || Number(callerGitHubUserId) <= 0 ||
+        !flock.ownerGitHubUserId ||
+        Number(flock.ownerGitHubUserId) !== Number(callerGitHubUserId) ||
+        flock.ownerGitHubUser !== String(callerGitHubUser || "").toLowerCase()) {
+      const err = new Error("Only the authenticated flock owner can change allowed scopes");
+      err.statusCode = 403;
+      throw err;
+    }
+    if (parsed.machineId || flock.flockType !== "shared" || flock.targetMachineId) {
+      const err = new Error("Scope updates require a shared flock, not an owner scope or guest pass");
+      err.statusCode = 400;
+      throw err;
+    }
+    if (Object.values(flock.members || {}).some((member) => !scopes.includes(member.scope))) {
+      const err = new Error("Scope update would exclude existing members; remove them explicitly first");
+      err.statusCode = 409;
+      throw err;
+    }
+    const changed = JSON.stringify(flock.allowedScopes) !== JSON.stringify(scopes) ||
+      flock.ownerMembershipMode !== "explicit";
+    if (changed) {
+      flock.allowedScopes = scopes;
+      // Widening eligibility must not silently enroll every other owner machine.
+      flock.ownerMembershipMode = "explicit";
+      flock.rosterEpoch = (Number(flock.rosterEpoch) || 1) + 1;
+      saveV3FlockStore(store, storePath);
+    }
+    return { ok: true, flockId: flock.flockId, allowedScopes: flock.allowedScopes,
+      rosterEpoch: flock.rosterEpoch, ownerMembershipMode: flock.ownerMembershipMode, changed };
+  });
+}
+
 export async function createV3FlockInvite(
   {
     callerGitHubUser,
@@ -1607,7 +1668,7 @@ export async function createV3FlockInvite(
     durationMinutes = null,
     voucherTtlSeconds = null,
     maxDevices = 3,
-    allowedScopes = ["work"],
+    allowedScopes = undefined,
     trustTier = null,
     reissue = false,
     voucherSignature = null,
@@ -1647,6 +1708,14 @@ export async function createV3FlockInvite(
     }
 
     const existing = store.flocks[flockIdToUse];
+    const requestedScopes = allowedScopes === undefined ? null : validateFlockScopes(allowedScopes);
+    if (existing && requestedScopes &&
+        JSON.stringify([...(existing.allowedScopes?.length ? existing.allowedScopes : ["personal", "work"])].sort()) !==
+          JSON.stringify(requestedScopes)) {
+      const err = new Error("Invites cannot change existing flock scopes; the owner must update flock scopes explicitly");
+      err.statusCode = 409;
+      throw err;
+    }
     if (existing) {
       const isOwner =
         existing.ownerGitHubUser === cleanCaller ||
@@ -1685,7 +1754,7 @@ export async function createV3FlockInvite(
       ownerGitHubUser: parsed.owner,
       ownerGitHubUserId: callerGitHubUserId,
       flockType,
-      allowedScopes: Array.isArray(allowedScopes) && allowedScopes.length > 0 ? allowedScopes : ["work"],
+      allowedScopes: requestedScopes || ["work"],
       targetMachineId: parsed.machineId || null,
       expiresAtMs: null,
       sandbox,
@@ -3052,6 +3121,14 @@ export function createBootstrapServer({
             invitedGitHubUserId: resolvedInvitedUserId,
           },
           { storePath, sandbox: isPreview }
+        );
+        sendJson(res, 200, out);
+        return;
+      }
+
+      if (subPath === "/flocks/scopes" && req.method === "POST") {
+        const out = await updateV3FlockScopes(
+          { ...bodyData, callerGitHubUser, callerGitHubUserId }, { storePath }
         );
         sendJson(res, 200, out);
         return;

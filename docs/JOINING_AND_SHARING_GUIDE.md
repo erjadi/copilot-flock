@@ -98,6 +98,30 @@ can still finish.
 - Across different GitHub users (`trustTier: "guest"` or `"collaborator"`), access is strictly informational / scoped to `boundFlockId` and explicitly shared threads (`FLOCK_MUTATION_FORBIDDEN` blocks `self_update` or unapproved host mutations; `autopilot` + `allow-all` Coordinator/Thread Tracker execution is strictly limited to same-owner `owner_root` / `owner_scope` flocks).
 - When the 4 hours expire (or you revoke access early), the Bootstrap Broker refuses new token refreshes and evicts active WebSocket connections going forward.
 
+### D. Allow Personal and Work Machines in One Shared Flock
+
+> *"Allow both personal and work machines in `erjadi/studio-team`, preserving existing members and each machine's classification. Do not add any other machines."*
+
+For legacy broker-backed installations, Copilot uses the owner-only
+`update_flock_scopes` tool with `flock` and `allowed_scopes: ["personal", "work"]`.
+The broker must support `POST /api/v3/flocks/scopes`; an older deployment requires
+an approved broker update before the live policy can change. A source change or
+local cache edit is not a live policy update.
+
+The update advances the roster epoch, preserves existing members, pending
+vouchers and removal records, and switches that shared flock to explicit owner
+device enrollment. Widening eligibility does not enroll other owner machines;
+join only the requested devices using an invite. It does not change machine
+scope, other flock policies, thread sharing, or the built-in personal/work flocks.
+Narrowing scopes is rejected if it would exclude an existing member.
+
+`invite_to_flock.allowed_scopes` sets eligibility when creating a flock; omit it
+to retain the legacy work-only creation default or an existing flock's policy.
+Invites cannot change an existing policy. Copilot's CLI equivalents are
+`set-flock-scopes --flock <owner>/<team> --allowed-scopes personal,work` and
+`invite --target <owner>/<team> --github-user <user> --allowed-scopes personal,work`.
+These controls do not migrate broker-free installations to a legacy broker.
+
 ---
 
 ## 5. Security & Privacy: The 4 Anti-Leakage Hard Walls

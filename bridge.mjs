@@ -15430,6 +15430,12 @@ const MCP_TOOLS = [
           type: "number",
           description: "Maximum number of the invitee's devices allowed to redeem this invite (default: 3).",
         },
+        allowed_scopes: {
+          type: "array",
+          items: { type: "string", enum: ["personal", "work"] },
+          minItems: 1,
+          description: "Scopes for a new flock only. Omit to preserve existing policy; use update_flock_scopes to change it.",
+        },
         reissue: {
           type: "boolean",
           description: "Atomically invalidate prior matching vouchers and issue a replacement.",
@@ -15440,6 +15446,21 @@ const MCP_TOOLS = [
         },
       },
       required: ["target", "github_user"],
+    },
+  },
+  {
+    name: "update_flock_scopes",
+    description: "Legacy broker-backed owner-only scope policy update for one shared flock. Preserves members and device classifications; does not add machines.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        flock: { type: "string", description: "Exact shared flock address (<owner>/<flock>)." },
+        allowed_scopes: {
+          type: "array", minItems: 1,
+          items: { type: "string", enum: ["personal", "work"] },
+        },
+      },
+      required: ["flock", "allowed_scopes"],
     },
   },
   {
@@ -17217,6 +17238,7 @@ export async function executeMcpTool(cfg, name, args = {}, options = {}) {
         invitedUser: args.github_user,
         durationMinutes: args.duration_minutes || null,
         maxDevices: args.max_devices || 3,
+        ...(args.allowed_scopes !== undefined ? { allowedScopes: args.allowed_scopes } : {}),
         reissue: Boolean(args.reissue),
         voucherTtlSeconds: args.redemption_lifetime_hours
           ? Math.round(Number(args.redemption_lifetime_hours) * 3600)
@@ -17226,6 +17248,18 @@ export async function executeMcpTool(cfg, name, args = {}, options = {}) {
     if (!res?.ok) {
       throw new Error(res?.error || `Failed to create invite for ${args.target}`);
     }
+    return res;
+  }
+
+  if (name === "update_flock_scopes") {
+    if (cfg.protocol === "broker-free-v34") {
+      throw new Error("Scope policy updates are supported only by the legacy broker-backed protocol");
+    }
+    const res = callBootstrapV3Endpoint(cfg, "/flocks/scopes", {
+      method: "POST",
+      body: { flockId: args.flock, allowedScopes: args.allowed_scopes },
+    });
+    if (!res?.ok) throw new Error(res?.error || `Failed to update scopes for ${args.flock}`);
     return res;
   }
 
@@ -24849,6 +24883,17 @@ Usage:
       github_user: githubUser,
       duration_minutes: flags.duration ? Number(flags.duration) : null,
       max_devices: flags["max-devices"] ? Number(flags["max-devices"]) : 3,
+      ...(flags["allowed-scopes"] !== undefined
+        ? { allowed_scopes: String(flags["allowed-scopes"]).split(",").map((scope) => scope.trim()) } : {}),
+    });
+    console.log(JSON.stringify(out, null, 2));
+    return;
+  }
+
+  if (command === "set-flock-scopes") {
+    const out = await executeMcpTool(cfg, "update_flock_scopes", {
+      flock: flags.flock || positional[0],
+      allowed_scopes: String(flags["allowed-scopes"] || "").split(",").map((scope) => scope.trim()),
     });
     console.log(JSON.stringify(out, null, 2));
     return;

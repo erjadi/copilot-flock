@@ -456,7 +456,7 @@ test("broker HTTP routes admit signed invited devices without repo write access 
     const ownerInvites = [];
     for (const target of ["deployment-maintainer", "deployment-maintainer/work"]) {
       const selfInvite = await request("/api/v3/flocks/invite", "maintainer", {
-        targetAddress: target, invitedUser: "deployment-maintainer", allowedScopes: ["work"],
+        targetAddress: target, invitedUser: "deployment-maintainer",
       });
       assert.equal(selfInvite.status, 200, selfInvite.body.error);
       ownerInvites.push(...selfInvite.body.enrollmentJson.flocks);
@@ -6061,7 +6061,6 @@ test("reconcileAuthoritativeFlockMemberships heals downgraded owner roles, enfor
         targetAddress: "erjadi/studio-team",
         invitedUser: "alice",
         invitedGitHubUserId: 2002,
-        allowedScopes: ["work"],
         trustTier: "guest",
         durationMinutes: 30,
       },

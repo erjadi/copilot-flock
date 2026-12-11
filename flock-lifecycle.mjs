@@ -1949,7 +1949,7 @@ const EMBEDDED_RUNTIME_MANIFEST_FALLBACK = (() => {
     operationsSha = hashRuntimeModule(fs.readFileSync(path.join(__lifecycleDir, "flock-operations.mjs")));
     supportSha = hashRuntimeModule(fs.readFileSync(path.join(__lifecycleDir, "flock-support.mjs")));
   } catch {}
-  const entrypointSha = "d01b42633b49c29057e86a3888fc55cedc43e3fe1170dc1d494c19981d500fbf";
+  const entrypointSha = "ef0e2c09de1396963e3d891906284233c7d471c80c2b2220757f5e5d94c31d85";
   const fallback = {
     type: "copilot-flock-runtime-manifest-v1",
     schema: 1,
