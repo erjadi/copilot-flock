@@ -8,7 +8,7 @@ import * as canonical from "../flock.mjs";
 import * as legacy from "../bridge.mjs";
 
 const implementations = [canonical, legacy];
-const cfg = { protocol: "broker-free-v34", endpoint: "https://fixture.service.signalr.net",
+const cfg = { protocol: "broker-free-v34", machineId: "fixture-peer", endpoint: "https://fixture.service.signalr.net",
   host: "fixture.service.signalr.net", hub: "fixture_forbidden", clientToken: "fixture-private-token",
   credentialExpiresAt: Number.MAX_SAFE_INTEGER };
 
