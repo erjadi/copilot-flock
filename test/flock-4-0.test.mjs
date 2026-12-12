@@ -40,6 +40,7 @@ import {
   resolvePersistentOsTempDir,
   handleRpcAction,
   signRpcRequest,
+  ensureTokenLocalTransportCredentials,
 } from "../flock.mjs";
 
 function mkTemp(t, prefix = "flock40-") {
@@ -498,4 +499,107 @@ test("F4-18: resolvePersistentOsTempDir returns a writable OS temp directory out
   assert.ok(safeTemp);
   assert.equal(fs.existsSync(safeTemp), true);
   assert.equal(safeTemp.toLowerCase().includes(".copilot"), false);
+});
+
+test("F4-01 & F4-02: ensureTokenLocalTransportCredentials hot-adopts fresh disk vault and recovers INVALID_REFRESH_NONCE without restart", async (t) => {
+  const dir = mkTemp(t);
+  const flocksPath = path.join(dir, "flocks.json");
+  const vaultPath = path.join(dir, "flock-credentials.json");
+  const futureExp = Date.now() + 3600_000;
+
+  // Case 1: Daemon already refreshed disk vault -> long-lived MCP adopts it without even calling refreshFn
+  fs.writeFileSync(
+    vaultPath,
+    JSON.stringify({
+      type: "copilot-flock-token-local-credentials-v1",
+      credentials: {
+        erjadi: {
+          flockId: "erjadi",
+          flockUuid: "uuid-root",
+          endpoint: "https://example.service.signalr.net",
+          hubName: "copilotbridge",
+          clientToken: "fresh-disk-token",
+          credentialExpiresAtMs: futureExp,
+          serverNonce: "nonce-2",
+        },
+      },
+    }),
+    "utf8"
+  );
+  let refreshCalls = 0;
+  const cfg1 = {
+    machineId: "DESKTOP-2R3PAUG",
+    tokenLocalAuth: true,
+    unconfigured: true,
+    credentialFlockId: "erjadi",
+    flocksConfigPath: flocksPath,
+  };
+  await ensureTokenLocalTransportCredentials(cfg1, {
+    customPath: flocksPath,
+    refreshFn: async () => { refreshCalls++; },
+  });
+  assert.equal(refreshCalls, 0);
+  assert.equal(cfg1.unconfigured, false);
+  assert.equal(cfg1.clientToken, "fresh-disk-token");
+
+  // Case 2: Disk vault is expired AND /token/refresh returns INVALID_REFRESH_NONCE -> falls back to one signed sync without restart
+  fs.writeFileSync(
+    vaultPath,
+    JSON.stringify({
+      type: "copilot-flock-token-local-credentials-v1",
+      credentials: {
+        erjadi: {
+          flockId: "erjadi",
+          flockUuid: "uuid-root",
+          endpoint: "https://example.service.signalr.net",
+          hubName: "copilotbridge",
+          clientToken: null,
+          credentialExpiresAtMs: Date.now() - 60_000,
+          serverNonce: "stale-nonce",
+        },
+      },
+    }),
+    "utf8"
+  );
+  let syncCalls = 0;
+  const cfg2 = {
+    machineId: "DESKTOP-2R3PAUG",
+    tokenLocalAuth: true,
+    unconfigured: true,
+    credentialFlockId: "erjadi",
+    flocksConfigPath: flocksPath,
+  };
+  await ensureTokenLocalTransportCredentials(cfg2, {
+    customPath: flocksPath,
+    refreshFn: async () => {
+      const err = new Error("Invalid, expired, or already-consumed refresh serverNonce");
+      err.code = "INVALID_REFRESH_NONCE";
+      throw err;
+    },
+    syncFn: async () => {
+      syncCalls++;
+      fs.writeFileSync(
+        vaultPath,
+        JSON.stringify({
+          type: "copilot-flock-token-local-credentials-v1",
+          credentials: {
+            erjadi: {
+              flockId: "erjadi",
+              flockUuid: "uuid-root",
+              endpoint: "https://example.service.signalr.net",
+              hubName: "copilotbridge",
+              clientToken: "synced-fresh-token",
+              credentialExpiresAtMs: futureExp,
+              serverNonce: "nonce-3",
+            },
+          },
+        }),
+        "utf8"
+      );
+      return { ok: true };
+    },
+  });
+  assert.equal(syncCalls, 1);
+  assert.equal(cfg2.unconfigured, false);
+  assert.equal(cfg2.clientToken, "synced-fresh-token");
 });

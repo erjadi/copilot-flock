@@ -4494,23 +4494,59 @@ export async function ensureTokenLocalTransportCredentials(
     targetUserId = null,
     requireBroadcast = false,
     flockId = null,
+    customPath = cfg?.flocksConfigPath || getFlocksConfigPath(),
     refreshFn = refreshTokenLocalTransportCredentials,
     syncFn = syncFlockMemberships,
   } = {}
 ) {
   if (!isTokenLocalAuthEnabled(cfg)) return cfg;
-  const targetToken = targetUserId ? resolveSignalRRestUserToken(cfg, targetUserId) : null;
-  const broadcastToken = requireBroadcast ? cfg?.restTokens?.broadcast?.token : null;
-  const expiresSoon = !cfg?.credentialExpiresAt || cfg.credentialExpiresAt <= Date.now() + 30000;
-  if (!cfg?.clientToken || expiresSoon || (targetUserId && !targetToken) || (requireBroadcast && !broadcastToken)) {
+  const needsRefresh = () => {
+    const tTok = targetUserId ? resolveSignalRRestUserToken(cfg, targetUserId) : null;
+    const bTok = requireBroadcast ? cfg?.restTokens?.broadcast?.token : null;
+    const expSoon = !cfg?.credentialExpiresAt || cfg.credentialExpiresAt <= Date.now() + 30000;
+    return !cfg?.clientToken || expSoon || (targetUserId && !tTok) || (requireBroadcast && !bTok);
+  };
+  if (needsRefresh()) {
+    // 1. Hot-adopt fresh disk vault first (e.g. rotated by resident daemon) to avoid stale-nonce races.
+    try {
+      const diskAdopted = applyCredentialVaultToConfig({ ...cfg, unconfigured: false }, customPath);
+      if (diskAdopted?.clientToken) {
+        Object.assign(cfg, diskAdopted, { unconfigured: false, vaultHotAdoptedAt: new Date().toISOString() });
+      }
+    } catch {}
+  }
+  if (needsRefresh()) {
     const actualFlockId = flockId || cfg?.credentialFlockId || cfg?.flockId || null;
-    await refreshFn(cfg, { flockId: actualFlockId });
+    try {
+      await refreshFn(cfg, { flockId: actualFlockId, customPath });
+    } catch (refreshErr) {
+      if (refreshErr?.code !== "INVALID_REFRESH_NONCE") throw refreshErr;
+      // Another process may have rotated the nonce concurrently: re-read disk vault, else run one bounded signed sync.
+      try {
+        const diskAdopted = applyCredentialVaultToConfig({ ...cfg, unconfigured: false }, customPath);
+        if (diskAdopted?.clientToken) {
+          Object.assign(cfg, diskAdopted, { unconfigured: false, vaultHotAdoptedAt: new Date().toISOString() });
+        }
+      } catch {}
+      if (needsRefresh()) {
+        await syncFn(cfg, {
+          ...(actualFlockId ? { flockId: actualFlockId } : {}),
+          customPath,
+          correlationId: crypto.randomUUID(),
+        });
+        const synced = applyCredentialVaultToConfig({ ...cfg, unconfigured: false }, customPath);
+        if (synced?.clientToken) {
+          Object.assign(cfg, synced, { unconfigured: false, vaultHotAdoptedAt: new Date().toISOString() });
+        }
+      }
+    }
     if (targetUserId && !resolveSignalRRestUserToken(cfg, targetUserId) && actualFlockId) {
       await syncFn(cfg, {
         flockId: actualFlockId,
+        customPath,
         correlationId: crypto.randomUUID(),
       });
-      await refreshFn(cfg, { flockId: actualFlockId });
+      await refreshFn(cfg, { flockId: actualFlockId, customPath });
     }
   }
   return cfg;
@@ -16320,13 +16356,29 @@ export async function executeMcpTool(cfg, name, args = {}, options = {}) {
   ]);
   const passiveHealth = ["flock_status", "bridge_status", "diagnose_flock_fleet", "diagnose_bridge_fleet"].includes(name) &&
     args.passive === true && !args.fix;
-  // Hot-adopt restored credentials from disk vault before rejecting on stale in-memory cfg.unconfigured (F4-02).
+  // Hot-adopt restored credentials from disk vault (or refresh an expired vault using the existing identity)
+  // before rejecting on stale in-memory cfg.unconfigured (F4-01 / F4-02).
   if (cfg?.unconfigured && cfg?.tokenLocalAuth && !zeroTransport.has(name) && !passiveHealth) {
     try {
       const vaultPath = options.flocksConfigPath || cfg?.flocksConfigPath || getFlocksConfigPath();
       const adopted = applyCredentialVaultToConfig({ ...cfg, unconfigured: false }, vaultPath);
-      if (adopted && (adopted.signalrClientToken || adopted.signalrRestToken || adopted.signalrEndpoint)) {
+      if (adopted && (adopted.clientToken || adopted.signalrClientToken || adopted.signalrRestToken || adopted.signalrEndpoint)) {
         Object.assign(cfg, adopted, { unconfigured: false, vaultHotAdoptedAt: new Date().toISOString() });
+      } else {
+        const vault = loadFlockCredentialVault(vaultPath);
+        const hasRefreshableEntry = Object.values(vault?.credentials || {}).some((entry) => entry?.serverNonce);
+        const existingIdentity = cfg.identity || readMachineIdentityKeypairPassive();
+        if (hasRefreshableEntry && existingIdentity) {
+          await ensureTokenLocalTransportCredentials(cfg, {
+            customPath: vaultPath,
+            ...(options.refreshTokenLocalFn ? { refreshFn: options.refreshTokenLocalFn } : {}),
+            ...(options.syncFlockMembershipsFn ? { syncFn: options.syncFlockMembershipsFn } : {}),
+          });
+          if (cfg.clientToken || cfg.signalrClientToken || cfg.signalrRestToken) {
+            cfg.unconfigured = false;
+            cfg.vaultHotAdoptedAt = new Date().toISOString();
+          }
+        }
       }
     } catch {}
   }

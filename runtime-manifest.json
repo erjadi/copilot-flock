@@ -9,7 +9,7 @@
   "files": {
     "bridge.mjs": {
       "role": "entrypoint",
-      "sha256": "717d1e9719ecc969e5691669f07c09b3d0c3c1a049b64d81fbba3d9f9589b495",
+      "sha256": "0874588656b6caf39f6eaefd54b10195a65fb74981a276505d909dc785b92402",
       "imports": [
         "./flock-broker-free.mjs",
         "./flock-lifecycle.mjs",
@@ -38,7 +38,7 @@
     },
     "flock-lifecycle.mjs": {
       "role": "companion",
-      "sha256": "c43a59d16b8f6921e6010d76dfdad7fa1e302c4b18679f4fef0b605ec3695103",
+      "sha256": "62b9767b6434794e1d70cc7358edba06ede739088d8b6be633c1e1d5b8477bb0",
       "imports": [
         "./flock-membership.mjs"
       ]
@@ -74,7 +74,7 @@
     },
     "flock.mjs": {
       "role": "entrypoint",
-      "sha256": "717d1e9719ecc969e5691669f07c09b3d0c3c1a049b64d81fbba3d9f9589b495",
+      "sha256": "0874588656b6caf39f6eaefd54b10195a65fb74981a276505d909dc785b92402",
       "imports": [
         "./flock-broker-free.mjs",
         "./flock-lifecycle.mjs",
@@ -85,5 +85,5 @@
       ]
     }
   },
-  "manifestDigest": "7c0b85ddac41fc15397a840c8feacde586fba4eb5d70045fb450928c110616ba"
+  "manifestDigest": "755903a6544af5e407b3c3f16a171cf98de7d53dd784b0e49406bbcf88316ad6"
 }
