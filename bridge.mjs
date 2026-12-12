@@ -5018,14 +5018,17 @@ export function listEffectiveShares(
       const expMs = snap?.expiresAt ? Date.parse(snap.expiresAt) : null;
       const expired = Boolean(expMs && Number.isFinite(expMs) && expMs <= now);
       if (expired) continue;
+      const sharedAtMs = snap?.sharedAt ? Date.parse(snap.sharedAt) : null;
       optInShares.push({
         sessionId: sid,
         title: snap?.title || sid,
         machineId: cfg?.machineId || os.hostname(),
         boundFlockId: fKey,
+        shareKind: snap?.mode === "live-session" ? "live_session" : "one_time_snapshot",
         capability: snap?.capability || "snapshot_read_only",
         mode: snap?.mode || "approved-snapshot",
         sharedAt: snap?.sharedAt || null,
+        snapshotAgeMs: sharedAtMs && Number.isFinite(sharedAtMs) ? Math.max(0, now - sharedAtMs) : null,
         expiresAt: snap?.expiresAt || null,
         effectiveRecipients: recipients.map((m) => ({
           machineId: m.machineId,
@@ -5039,6 +5042,7 @@ export function listEffectiveShares(
       flockUuid: fEntry.flockUuid || null,
       trustTier: fEntry.trustTier || "collaborator",
       allowedScopes: fEntry.allowedScopes || [],
+      autoBroadenToNewSessions: false,
       operationalEndpoints,
       optInShares,
     });
@@ -5049,6 +5053,92 @@ export function listEffectiveShares(
     flocks: flocksOut,
     revocationNotice:
       "Unsharing blocks future reads and deliveries on this device; previously delivered snapshots/replies are not erased.",
+  };
+}
+
+export function previewBulkUnshare(
+  cfg,
+  { flockId, flockUuid = null, sessionIds = null, all = false } = {},
+  customPath = getFlocksConfigPath()
+) {
+  const parsed = parseFlockAddress(flockId, cfg?.githubUser);
+  const fCfg = loadLocalFlocksConfig(cfg, customPath);
+  const fEntry = fCfg.flocks?.[parsed.flockId];
+  if (!fEntry) {
+    const err = new Error(`Flock "${parsed.flockId}" not found locally`);
+    err.code = "FLOCK_NOT_FOUND";
+    err.statusCode = 404;
+    throw err;
+  }
+  if (flockUuid && fEntry.flockUuid && String(fEntry.flockUuid) !== String(flockUuid).trim()) {
+    const err = new Error(`Flock UUID mismatch for "${parsed.flockId}"`);
+    err.code = "FLOCK_UUID_MISMATCH";
+    err.statusCode = 409;
+    throw err;
+  }
+  const existingIds = Array.from(
+    new Set([...(fEntry.sharedSessionIds || []), ...Object.keys(fEntry.sharedSnapshots || {})])
+  );
+  const targetIds = all
+    ? existingIds
+    : (Array.isArray(sessionIds) ? sessionIds.map((s) => String(s || "").trim()).filter(Boolean) : [])
+        .filter((sid) => existingIds.includes(sid));
+  const confirmationToken = crypto
+    .createHash("sha256")
+    .update(`copilot-flock-bulk-unshare-v4|${parsed.flockId}|${fEntry.flockUuid || ""}|${targetIds.sort().join(",")}`)
+    .digest("hex")
+    .slice(0, 24);
+  return {
+    ok: true,
+    flockId: parsed.flockId,
+    flockUuid: fEntry.flockUuid || null,
+    count: targetIds.length,
+    sessions: targetIds.map((sid) => ({
+      sessionId: sid,
+      title: fEntry.sharedSnapshots?.[sid]?.title || sid,
+      shareKind: fEntry.sharedSnapshots?.[sid]?.mode === "live-session" ? "live_session" : "one_time_snapshot",
+      sharedAt: fEntry.sharedSnapshots?.[sid]?.sharedAt || null,
+    })),
+    operationalResponderPreserved: true,
+    defaultBacklogDisposition: "discard",
+    confirmationToken,
+    revocationNotice:
+      "Bulk unsharing blocks future reads/deliveries immediately on this device while preserving the Flock Operational Responder. Previously delivered snapshots are not erased.",
+  };
+}
+
+export function bulkUnshareThreads(
+  cfg,
+  { flockId, flockUuid = null, sessionIds = null, all = false, confirmationToken } = {},
+  customPath = getFlocksConfigPath()
+) {
+  const plan = previewBulkUnshare(cfg, { flockId, flockUuid, sessionIds, all }, customPath);
+  if (!confirmationToken || String(confirmationToken).trim() !== plan.confirmationToken) {
+    const err = new Error("Missing or stale bulk-unshare confirmationToken; re-run preview_bulk_unshare");
+    err.code = "BULK_UNSHARE_CONFIRMATION_MISMATCH";
+    err.statusCode = 409;
+    throw err;
+  }
+  const fCfg = loadLocalFlocksConfig(cfg, customPath);
+  const fEntry = fCfg.flocks?.[plan.flockId];
+  const removeSet = new Set(plan.sessions.map((s) => s.sessionId));
+  if (Array.isArray(fEntry.sharedSessionIds)) {
+    fEntry.sharedSessionIds = fEntry.sharedSessionIds.filter((sid) => !removeSet.has(sid));
+  }
+  if (fEntry.sharedSnapshots) {
+    for (const sid of removeSet) delete fEntry.sharedSnapshots[sid];
+  }
+  saveLocalFlocksConfig(fCfg, customPath);
+  return {
+    ok: true,
+    status: "confirmed",
+    flockId: plan.flockId,
+    flockUuid: plan.flockUuid,
+    unsharedCount: removeSet.size,
+    unsharedSessionIds: [...removeSet],
+    remainingSharedCount: (fEntry.sharedSessionIds || []).length,
+    operationalResponderPreserved: true,
+    revocationNotice: plan.revocationNotice,
   };
 }
 
@@ -14197,6 +14287,23 @@ export function createDaemonHeartbeatMonitor({
 
 const AFTER_RPC_RESPONSE = Symbol("afterRpcResponse");
 
+function isValidRollbackSourcePath(source, root, updateId) {
+  const base = path.basename(source);
+  const parent = path.dirname(source);
+  try {
+    if (parent === fs.realpathSync(root) && base.startsWith(`.runtime-rollback-${updateId}-`)) {
+      return true;
+    }
+  } catch {}
+  const tempRoots = new Set();
+  try { tempRoots.add(fs.realpathSync(os.tmpdir())); } catch {}
+  try {
+    const persistentTemp = resolvePersistentOsTempDir();
+    if (persistentTemp) tempRoots.add(fs.realpathSync(persistentTemp));
+  } catch {}
+  return tempRoots.has(parent) && base.startsWith(`flock-update-rollback-${updateId}-`);
+}
+
 export function recoverUnlaunchedRuntimeUpdate(root, updateId, error, code) {
   const filename = assertNoLinks(path.join(root, "update-activation.json"));
   const journal = JSON.parse(fs.readFileSync(filename, "utf8"));
@@ -14208,8 +14315,7 @@ export function recoverUnlaunchedRuntimeUpdate(root, updateId, error, code) {
   try {
     if (journal.rollbackSource) {
       const source = assertNoLinks(path.resolve(journal.rollbackSource));
-      if (path.dirname(source) !== fs.realpathSync(os.tmpdir()) ||
-          !path.basename(source).startsWith(`flock-update-rollback-${updateId}-`) ||
+      if (!isValidRollbackSourcePath(source, root, updateId) ||
           loadRuntimeManifest(source).manifestDigest !== journal.previousManifestDigest) {
         throw new Error("Rollback source ownership/digest is unproven");
       }
@@ -16029,6 +16135,37 @@ const MCP_TOOLS = [
         expires_at: { type: "string", description: "Optional ISO-8601 expiry timestamp." },
       },
       required: ["flock", "session_id"],
+    },
+  },
+  {
+    name: "preview_bulk_unshare",
+    description:
+      "Preview bulk unsharing of multiple or all opt-in threads for a pinned (flock, flock_uuid) before revoking. Preserves the Flock Operational Responder.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        flock: { type: "string", description: "Exact target flock (<owner>/<flock>)." },
+        flock_uuid: { type: "string", description: "Optional expected immutable flockUuid." },
+        session_ids: { type: "array", items: { type: "string" }, description: "Explicit session IDs to unshare." },
+        all: { type: "boolean", description: "Set true to preview unsharing all opt-in threads in this flock." },
+      },
+      required: ["flock"],
+    },
+  },
+  {
+    name: "bulk_unshare_threads",
+    description:
+      "Execute bulk unsharing using the exact confirmation_token from preview_bulk_unshare.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        flock: { type: "string", description: "Exact target flock (<owner>/<flock>)." },
+        flock_uuid: { type: "string", description: "Optional expected immutable flockUuid." },
+        session_ids: { type: "array", items: { type: "string" }, description: "Explicit session IDs to unshare." },
+        all: { type: "boolean", description: "Set true to unshare all opt-in threads in this flock." },
+        confirmation_token: { type: "string", description: "Confirmation token from preview_bulk_unshare." },
+      },
+      required: ["flock", "confirmation_token"],
     },
   },
   {
@@ -18003,6 +18140,33 @@ export async function executeMcpTool(cfg, name, args = {}, options = {}) {
     );
   }
 
+  if (name === "preview_bulk_unshare") {
+    return previewBulkUnshare(
+      cfg,
+      {
+        flockId: args.flock,
+        flockUuid: args.flock_uuid || null,
+        sessionIds: args.session_ids || null,
+        all: Boolean(args.all),
+      },
+      options.flocksConfigPath || cfg?.flocksConfigPath || getFlocksConfigPath()
+    );
+  }
+
+  if (name === "bulk_unshare_threads") {
+    return bulkUnshareThreads(
+      cfg,
+      {
+        flockId: args.flock,
+        flockUuid: args.flock_uuid || null,
+        sessionIds: args.session_ids || null,
+        all: Boolean(args.all),
+        confirmationToken: args.confirmation_token,
+      },
+      options.flocksConfigPath || cfg?.flocksConfigPath || getFlocksConfigPath()
+    );
+  }
+
   if (name === "smoke_test_flock") {
     const auth = authorizeCallerFlockSelection(cfg, args.flock, {
       flocksConfigPath: options.flocksConfigPath || cfg?.flocksConfigPath || getFlocksConfigPath(),
@@ -18926,7 +19090,7 @@ export async function syncRemoteGitBranch(
     }).trim();
 
   const bundleName = `sync-${sanitizeRefSegment(activeBranch)}-${Date.now()}.bundle`;
-  const tmpBundle = path.join(os.tmpdir(), bundleName);
+  const tmpBundle = path.join(resolvePersistentOsTempDir() || os.tmpdir(), bundleName);
   try {
     execFileSync("git", ["-C", localRepo, "bundle", "create", tmpBundle, activeBranch], {
       stdio: ["ignore", "pipe", "pipe"],
@@ -19578,7 +19742,7 @@ export async function reviewReleaseCandidate(cfg, params = {}, internalOptions =
     );
     diffStat = diffRes.ok && diffRes.stdout.trim() ? diffRes.stdout.trim() : candidateSha;
 
-    tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "flock-vote-"));
+    tmpRoot = fs.mkdtempSync(path.join(resolvePersistentOsTempDir() || os.tmpdir(), "flock-vote-"));
     const tmpRootReal = fs.realpathSync(tmpRoot);
     const fixtureDir = path.join(tmpRootReal, "fixture");
     const isolatedHome = path.join(tmpRootReal, "home");
@@ -20197,8 +20361,7 @@ export async function activateRuntimeUpdate(cfg, {
   }
   if (journal.rollbackSource) {
     const source = assertNoLinks(path.resolve(journal.rollbackSource));
-    if (path.dirname(source) !== fs.realpathSync(os.tmpdir()) ||
-        !path.basename(source).startsWith(`flock-update-rollback-${updateId}-`) ||
+    if (!isValidRollbackSourcePath(source, root, updateId) ||
         fs.existsSync(path.join(source, ".git"))) {
       throw new Error("Rollback source ownership is unproven");
     }
@@ -20403,7 +20566,7 @@ export async function performLocalSelfUpdate(
     resident: buildInProcessResidentRuntime(),
   });
   if (previousStates.installed?.complete) {
-    rollbackSource = fs.mkdtempSync(path.join(os.tmpdir(), `flock-update-rollback-${updateId}-`));
+    rollbackSource = fs.mkdtempSync(path.join(resolvedTargetDir, `.runtime-rollback-${updateId}-`));
     const previousManifest = loadRuntimeManifest(resolvedTargetDir);
     for (const filename of Object.keys(previousManifest.files)) {
       fs.copyFileSync(
@@ -21816,6 +21979,23 @@ export async function diagnoseLocalBridgeState(
       headlessCliAvailable: Boolean(copilotCliBin),
       wsPort: wsInfo?.port || null,
       copilotCliBin: copilotCliBin || null,
+    },
+    authRoute:
+      cfg?.protocol === "broker-free-v34"
+        ? "broker_free_member_cert"
+        : cfg?.tokenLocalAuth
+          ? "token_local_ed25519"
+          : cfg?.bootstrapUrl
+            ? "device_signed_bootstrap"
+            : "direct_connection_string",
+    localDesktopHealth: {
+      reachable: Boolean(wsInfo),
+      wsPort: wsInfo?.port || null,
+      lastSuccessAt: wsInfo ? new Date().toISOString() : null,
+    },
+    peerTransportHealth: {
+      connected: Boolean(daemonReport?.running),
+      lastSuccessAt: daemonState?.state?.updatedAt || null,
     },
     bootPersistence,
     threads: {

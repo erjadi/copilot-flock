@@ -1949,7 +1949,7 @@ const EMBEDDED_RUNTIME_MANIFEST_FALLBACK = (() => {
     operationsSha = hashRuntimeModule(fs.readFileSync(path.join(__lifecycleDir, "flock-operations.mjs")));
     supportSha = hashRuntimeModule(fs.readFileSync(path.join(__lifecycleDir, "flock-support.mjs")));
   } catch {}
-  const entrypointSha = "076ec1bc517e6242e409ecbd0adc1d6f34678dd55755f73356dc5128a44d01e1";
+  const entrypointSha = "d05b9b8f7e3c1b629ada2fbc73628bd1aa59da368803ade933d9c80f1b86c35a";
   const fallback = {
     type: "copilot-flock-runtime-manifest-v1",
     schema: 1,
@@ -2420,6 +2420,80 @@ export function recordRuntimeUpdatePhase(targetDir, {
   };
   updateRuntimeState(targetDir, { update: entry });
   return entry;
+}
+
+export function downgradeRuntime36({
+  root, sourceDir, expectedManifestDigest, apply = false, paths = lifecyclePaths(),
+} = {}) {
+  if (!root || !sourceDir || !/^[a-f0-9]{64}$/.test(expectedManifestDigest || "")) {
+    throw runtimeError("DOWNGRADE_UNSAFE", "Supply the stopped installation, verified 3.6 source and pinned manifest SHA-256 digest");
+  }
+  root = assertNoLinks(path.resolve(root));
+  sourceDir = assertNoLinks(path.resolve(sourceDir));
+  const abort = (message) => { throw runtimeError("DOWNGRADE_UNSAFE", message); };
+  if (!paths.roots.includes(root) || fs.existsSync(path.join(root, ".git")) || sourceDir === root) {
+    abort("Use an owned, stopped installation and a separate verified 3.6 source");
+  }
+  const read = (name, fallback = {}) => {
+    const filename = assertNoLinks(path.join(root, name));
+    return fs.existsSync(filename) ? JSON.parse(fs.readFileSync(filename, "utf8")) : fallback;
+  };
+  const daemonPid = path.join(root, "daemon.pid");
+  if (fs.existsSync(daemonPid) && inspectProcess(Number(fs.readFileSync(daemonPid, "utf8")))) {
+    abort("Stop the creation-pinned daemon before downgrade");
+  }
+  const leases = read("cli-leases.json", { leases: {} }).leases;
+  const operations = read("operations.json", { operations: {} }).operations;
+  if (!leases || typeof leases !== "object" || Array.isArray(leases) || Object.keys(leases).length) {
+    abort("Headless CLI leases require reconciliation before downgrade");
+  }
+  const terminal = new Set(["completed", "failed", "cancelled", "rejected_policy", "expired", "quarantined_uncertain"]);
+  if (!operations || typeof operations !== "object" || Array.isArray(operations) ||
+      Object.values(operations).some((op) => !terminal.has(op?.state))) {
+    abort("Active operations prevent downgrade");
+  }
+  if ((read("processed-offline-ids.json").inFlightIds || []).length ||
+      fs.existsSync(path.join(root, "update-activation.json")) ||
+      fs.existsSync(path.join(root, RUNTIME_CUTOVER_JOURNAL_FILENAME))) {
+    abort("Pending execution or activation requires recovery before downgrade");
+  }
+  const manifest = loadRuntimeManifest(sourceDir, { requiredModules: [] });
+  if (!/^3\.6\./.test(manifest.version) || manifest.manifestDigest !== expectedManifestDigest) {
+    abort("Pin the independently verified 3.6 runtime manifest digest");
+  }
+  const computed = computeRuntimeManifest(sourceDir, {
+    version: manifest.version,
+    entrypoints: manifest.entrypoints,
+    requiredModules: Object.keys(manifest.files),
+  });
+  if (computed.manifestDigest !== expectedManifestDigest) {
+    abort("3.6 artifact closure does not match the pinned manifest");
+  }
+  defaultRunImportCheck(sourceDir, manifest);
+  if (!apply) {
+    return {
+      ok: true,
+      applied: false,
+      targetVersion: manifest.version,
+      expectedManifestDigest,
+      preservesTokenLocalVault: true,
+      preservesMonotonicRegistry: true,
+    };
+  }
+  const result = stageAndActivateRuntime({
+    sourceDir,
+    targetDir: root,
+    verifyImports: true,
+    updateId: `downgrade-36-${Date.now()}`,
+  });
+  return {
+    ok: true,
+    applied: true,
+    targetVersion: manifest.version,
+    manifestDigest: result.manifestDigest,
+    preservesTokenLocalVault: true,
+    preservesMonotonicRegistry: true,
+  };
 }
 
 export function downgradeRuntime35({
