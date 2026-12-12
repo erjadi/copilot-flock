@@ -4,7 +4,20 @@ Licensed under [Apache-2.0](./LICENSE). Copyright 2026 Eric Jadi.
 Viewer preview data, hostnames, network addresses and governance examples are
 synthetic, not captured conversations or real signed release evidence.
 
-**3.6.1 candidate, not yet released or deployed:** Adds noninteractive,
+**4.0.0 release:** Adds explicit multi-flock routing (`RouteContext`,
+pre-flight scope protection, separated active/owned-only/retained catalogs), a
+**Sharing Control Panel** with pre-share previews and **bulk unshare**, an
+automatic membership-scoped **tool-free Operational Responder** with a real
+`"tell me when you get this"` receipt smoke test (`smoke_test_flock`), two-step
+GUID-bound **whole-flock deletion** with permanent name reservation, a
+**two-way isolated temporary trusted support channel**, 3-axis delivery truth
+and Desktop WebSocket reconciliation fixes, **restart-free credential
+refresh** (including `INVALID_REFRESH_NONCE` recovery), persistent OS temp
+hygiene, and **100% backwards compatibility with `3.6.1`** (`protocolVersion:
+40`, `MIN_COMPATIBLE_PROTOCOL_VERSION: 36`). See
+[4.0.0 release notes](./docs/RELEASE_NOTES_4_0.md).
+
+**3.6.1 baseline:** Adds noninteractive,
 process-contained credential lookup, a persistent explicit-stop/autostart guard,
 and authorized fresh-presence discovery fixes to the complete 3.6 baseline.
 Ask Copilot to stop the Flock daemon to disable automatic startup, and to start

@@ -6,8 +6,9 @@ If your human user pointed you at this repository (`https://github.com/erjadi/co
 
 ## 0. Select the Protocol Before Setup
 
-This source is the 3.4.1 candidate; a version string is not proof of a released or
-validated deployment. Confirm the published tag and exact-commit evidence. For new setup,
+This repository is **Copilot Flock `4.0.0`** (`FLOCK_PROTOCOL_VERSION = 40`,
+100% backwards compatible with `3.6.1` peers at `protocolVersion = 36`; see
+[4.0.0 release notes](docs/RELEASE_NOTES_4_0.md)). For new setup,
 use [the broker-free guide](docs/BROKER_FREE_V34.md): the default provisions
 only SignalR Serverless and Service Bus Standard with narrow Send/Listen
 policies. No default broker, Web App, hosting plan or managed identity.
