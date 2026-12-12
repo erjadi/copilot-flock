@@ -204,13 +204,20 @@ function copyRuntimeModules(sourceDirectory, destinationDirectory, installedEntr
   }
 }
 
-export const BRIDGE_VERSION = "3.6.1";
-export const FLOCK_PROTOCOL_VERSION = 36;
+export const BRIDGE_VERSION = "4.0.0";
+export const FLOCK_PROTOCOL_VERSION = 40;
+export const MIN_COMPATIBLE_PROTOCOL_VERSION = 36;
 export const FLOCK_CAPABILITIES = Object.freeze({
   brokerFreeOperations: true,
   operationQueryCancel: true,
   phasedRuntimeUpdate: true,
   quarantinedSupportMailbox: true,
+  supportTwoWay: true,
+  operationalResponder: true,
+  deleteFlock: true,
+  sharingControlPanel: true,
+  hotVaultAdoption: true,
+  persistentTempHygiene: true,
   compactDiagnostics: true,
   canonicalScopes: ["personal", "work"],
 });
@@ -4881,6 +4888,10 @@ export function shareThreadWithFlock(
       ...(meta?.repo ? { repo: meta.repo } : {}),
       ...(meta?.session_type ? { sessionType: meta.session_type } : {}),
       mode,
+      capability: arguments[1]?.capability || "snapshot_read_only",
+      expiresAt: arguments[1]?.expiresAt || null,
+      backlogDisposition: arguments[1]?.backlogDisposition || "discard",
+      previewDigest: arguments[1]?.previewDigest || null,
       summarySnapshot: summarySnapshot || null,
       sharedAt,
     };
@@ -4891,13 +4902,252 @@ export function shareThreadWithFlock(
   const firstEntry = sharedEntries[0];
   return {
     ok: true,
+    status: "confirmed",
     flockId: parsed.flockId,
+    flockUuid: flockEntry.flockUuid || null,
     sessionId: firstEntry.sessionId,
     sessionIds: sharedEntries.map((e) => e.sessionId),
     sharedCount: sharedEntries.length,
     mode,
+    capability: firstEntry.capability,
+    expiresAt: firstEntry.expiresAt,
+    backlogDisposition: firstEntry.backlogDisposition,
+    revocationNotice:
+      "Revoking later blocks future reads and deliveries on this device; content already delivered to remote machines is not erased.",
     sharedEntry: firstEntry,
     sharedEntries,
+  };
+}
+
+export function previewShareThread(
+  cfg,
+  { flockId, flockUuid = null, sessionId, summarySnapshot = null, capability = "snapshot_read_only", expiresAt = null },
+  customPath = getFlocksConfigPath()
+) {
+  const parsed = parseFlockAddress(flockId, cfg?.githubUser);
+  const fCfg = loadLocalFlocksConfig(cfg, customPath);
+  const flockEntry = fCfg.flocks?.[parsed.flockId] || null;
+  if (flockUuid && flockEntry?.flockUuid && String(flockEntry.flockUuid) !== String(flockUuid).trim()) {
+    const err = new Error(`Flock UUID mismatch for "${parsed.flockId}"`);
+    err.code = "FLOCK_UUID_MISMATCH";
+    err.statusCode = 409;
+    throw err;
+  }
+  const cleanSid = String(sessionId || "").trim();
+  if (!cleanSid) throw new Error("Missing sessionId for previewShareThread");
+  let meta = null;
+  try {
+    const localSessions = queryLocalSessionsFromDb({ query: cleanSid, limit: 20 });
+    meta =
+      localSessions.find(
+        (s) =>
+          String(s.session_id || "").toLowerCase() === cleanSid.toLowerCase() ||
+          String(s.title || "").toLowerCase() === cleanSid.toLowerCase()
+      ) || null;
+  } catch {}
+  const resolvedSid = String(meta?.session_id || cleanSid).trim();
+  const redactedPreview = redactFlockSnapshot(
+    summarySnapshot || `Approved snapshot for "${meta?.title || resolvedSid}" (${resolvedSid})`
+  );
+  const previewDigest = crypto
+    .createHash("sha256")
+    .update(`${parsed.flockId}|${flockEntry?.flockUuid || ""}|${resolvedSid}|${capability}|${redactedPreview}`)
+    .digest("hex")
+    .slice(0, 24);
+  const activeMembers = extractPolicyMembersList(flockEntry || {}).filter((m) => !m?.removed);
+  return {
+    ok: true,
+    flockId: parsed.flockId,
+    flockUuid: flockEntry?.flockUuid || flockUuid || null,
+    sessionId: resolvedSid,
+    title: meta?.title || resolvedSid,
+    capability,
+    expiresAt: expiresAt || null,
+    defaultBacklogDisposition: "discard",
+    pendingOfflineBacklogCount: 0,
+    redactedPreview,
+    previewDigest,
+    effectiveRecipients: activeMembers.map((m) => ({
+      machineId: m.machineId,
+      githubUser: m.githubUser || null,
+      trustTier: m.trustTier || flockEntry?.trustTier || "collaborator",
+      scope: m.scope || null,
+    })),
+    revocationNotice:
+      "Future reads and deliveries are blocked immediately upon unsharing on this device. Content already delivered to remote peers is not erased.",
+  };
+}
+
+export function listEffectiveShares(
+  cfg,
+  { flockId = null, flockUuid = null } = {},
+  customPath = getFlocksConfigPath()
+) {
+  const fCfg = loadLocalFlocksConfig(cfg, customPath);
+  const targetFlockId = flockId ? parseFlockAddress(flockId, cfg?.githubUser).flockId : null;
+  const now = Date.now();
+  const flocksOut = [];
+  for (const [fKey, fEntry] of Object.entries(fCfg.flocks || {})) {
+    if (targetFlockId && fKey !== targetFlockId) continue;
+    if (flockUuid && fEntry?.flockUuid && String(fEntry.flockUuid) !== String(flockUuid).trim()) {
+      const err = new Error(`Flock UUID mismatch for "${fKey}"`);
+      err.code = "FLOCK_UUID_MISMATCH";
+      err.statusCode = 409;
+      throw err;
+    }
+    const recipients = extractPolicyMembersList(fEntry).filter((m) => !m?.removed);
+    const fUuid = fEntry.flockUuid || fKey;
+    const operationalEndpoints = [
+      {
+        endpointId: `op-responder:${fUuid}`,
+        title: `Flock Operational Responder (${fKey})`,
+        sessionType: "operational_responder",
+        responderMode: "tool_free_llm_session",
+        capabilities: ["receipt_reply"],
+        toolFree: true,
+        audienceCount: recipients.length,
+        effectiveRecipients: recipients.map((m) => ({
+          machineId: m.machineId,
+          githubUser: m.githubUser || null,
+          trustTier: m.trustTier || fEntry.trustTier || "collaborator",
+        })),
+      },
+    ];
+    const optInShares = [];
+    for (const [sid, snap] of Object.entries(fEntry.sharedSnapshots || {})) {
+      const expMs = snap?.expiresAt ? Date.parse(snap.expiresAt) : null;
+      const expired = Boolean(expMs && Number.isFinite(expMs) && expMs <= now);
+      if (expired) continue;
+      optInShares.push({
+        sessionId: sid,
+        title: snap?.title || sid,
+        machineId: cfg?.machineId || os.hostname(),
+        boundFlockId: fKey,
+        capability: snap?.capability || "snapshot_read_only",
+        mode: snap?.mode || "approved-snapshot",
+        sharedAt: snap?.sharedAt || null,
+        expiresAt: snap?.expiresAt || null,
+        effectiveRecipients: recipients.map((m) => ({
+          machineId: m.machineId,
+          githubUser: m.githubUser || null,
+          trustTier: m.trustTier || fEntry.trustTier || "collaborator",
+        })),
+      });
+    }
+    flocksOut.push({
+      flockId: fKey,
+      flockUuid: fEntry.flockUuid || null,
+      trustTier: fEntry.trustTier || "collaborator",
+      allowedScopes: fEntry.allowedScopes || [],
+      operationalEndpoints,
+      optInShares,
+    });
+  }
+  return {
+    ok: true,
+    machineId: cfg?.machineId || os.hostname(),
+    flocks: flocksOut,
+    revocationNotice:
+      "Unsharing blocks future reads and deliveries on this device; previously delivered snapshots/replies are not erased.",
+  };
+}
+
+export function resolveFlockRoute(
+  cfg,
+  { flock = null, targetMachine = null, action = "send_message", routeContext = null } = {},
+  customPath = getFlocksConfigPath()
+) {
+  const callerScope = normalizeScope(cfg?.scope, "work");
+  const callerOwner = normalizeGitHubUser(cfg?.githubUser)?.toLowerCase() || null;
+  if (routeContext?.flockId && flock) {
+    const requested = parseFlockAddress(flock, cfg?.githubUser);
+    if (requested.flockId !== String(routeContext.flockId).toLowerCase()) {
+      const err = new Error(
+        `Route context pinned to flock "${routeContext.flockId}" cannot switch to "${requested.flockId}"`
+      );
+      err.code = "ROUTE_CONTEXT_MISMATCH";
+      err.statusCode = 403;
+      throw err;
+    }
+  }
+  if (flock) {
+    const auth = authorizeCallerFlockSelection(cfg, flock, { flocksConfigPath: customPath });
+    const fCfg = readRawStoredFlocksConfig(cfg, customPath);
+    const policy = fCfg.flocks?.[auth.flockId] || null;
+    if (routeContext?.flockUuid && policy?.flockUuid && String(policy.flockUuid) !== String(routeContext.flockUuid)) {
+      const err = new Error(`Route context flockUuid mismatch for "${auth.flockId}"`);
+      err.code = "ROUTE_CONTEXT_MISMATCH";
+      err.statusCode = 403;
+      throw err;
+    }
+    return {
+      resolved: true,
+      routeContext: {
+        flockId: auth.flockId,
+        flockUuid: policy?.flockUuid || routeContext?.flockUuid || null,
+        protocol: cfg?.protocol || "legacy-v3",
+        routeKind: auth.parsed?.isOwnerRoot ? "owner_root" : "explicit_membership",
+        callerScope,
+        targetMachineId: targetMachine || auth.targetMachineId || null,
+        action,
+      },
+      rationale: `Explicitly authorized flock "${auth.flockId}"`,
+    };
+  }
+  const fCfg = readRawStoredFlocksConfig(cfg, customPath);
+  const now = Date.now();
+  const cleanTarget = targetMachine ? String(targetMachine).trim().toLowerCase() : null;
+  const candidates = [];
+  for (const [fKey, policy] of Object.entries(fCfg.flocks || {})) {
+    if (!policy || policy.revoked === true) continue;
+    if (policy.membershipExpiresAtMs && Number(policy.membershipExpiresAtMs) <= now) continue;
+    const allowed = Array.isArray(policy.allowedScopes)
+      ? policy.allowedScopes.map((s) => normalizeScope(s, "")).filter(Boolean)
+      : [];
+    if (allowed.length > 0 && !allowed.includes(callerScope)) continue;
+    const members = extractPolicyMembersList(policy).filter((m) => !m?.removed);
+    if (cleanTarget && !members.some((m) => String(m?.machineId || "").toLowerCase() === cleanTarget)) {
+      continue;
+    }
+    candidates.push({
+      flockId: fKey,
+      flockUuid: policy.flockUuid || null,
+      trustTier: policy.trustTier || "collaborator",
+      allowedScopes: allowed,
+    });
+  }
+  if (candidates.length === 1) {
+    const pick = candidates[0];
+    return {
+      resolved: true,
+      routeContext: {
+        flockId: pick.flockId,
+        flockUuid: pick.flockUuid,
+        protocol: cfg?.protocol || "legacy-v3",
+        routeKind: "inferred_unique",
+        callerScope,
+        targetMachineId: targetMachine || null,
+        action,
+      },
+      rationale: `Unique active authorized membership "${pick.flockId}" matching target`,
+    };
+  }
+  if (candidates.length > 1) {
+    const err = new Error(
+      `Ambiguous flock route for target "${targetMachine || "any"}": ${candidates.length} active flocks match (${candidates.map((c) => c.flockId).join(", ")}). Specify flock explicitly.`
+    );
+    err.code = "AMBIGUOUS_FLOCK_ROUTE";
+    err.statusCode = 409;
+    err.candidates = candidates;
+    throw err;
+  }
+  return {
+    resolved: false,
+    errorCode: "NO_ACTIVE_ROUTE",
+    candidates: [],
+    remediation: callerOwner
+      ? `No active local membership matched "${targetMachine || ""}". For same-owner cross-scope requests, pass explicit flock "${callerOwner}".`
+      : `No active local membership matched "${targetMachine || ""}".`,
   };
 }
 
@@ -5311,12 +5561,29 @@ export function projectPublicFlocksResponse(result, options = {}) {
   const full = options.full === true || options.detail === "full";
   const flockPage = boundedPage(result.flocks || [], { cursor: options.cursor, limit: options.limit, full });
   const memberPage = boundedPage(result.knownMembers || [], { cursor: options.cursor, limit: options.limit, full });
+  const activeIds = new Set((result.flocks || []).map((f) => String(f?.flockId || "").toLowerCase()).filter(Boolean));
+  const ownedOnly = (Array.isArray(result.remoteOwnedFlocks) ? result.remoteOwnedFlocks : [])
+    .filter((f) => f?.flockId && !activeIds.has(String(f.flockId).toLowerCase()))
+    .map((f) => ({
+      flockId: f.flockId,
+      flockUuid: f.flockUuid || null,
+      flockType: f.flockType || null,
+      enrolledHere: false,
+      ownershipRole: "owner",
+      memberCount: Number(f.memberCount) || (Array.isArray(f.members) ? f.members.length : 0),
+    }));
+  const retainedList = Array.isArray(result.retainedAndRemoved) ? result.retainedAndRemoved : [];
   const projected = {
     machineId: result.machineId,
     protocol: result.protocol,
     canonicalAddress: result.canonicalAddress,
     scope: result.scope,
     effectiveOwner: result.effectiveOwner,
+    activeCount: (result.flocks || []).length,
+    ownedOnlyCount: ownedOnly.length,
+    retainedCount: retainedList.length,
+    ownedCatalogOnly: ownedOnly,
+    retainedAndRemoved: retainedList,
     flocks: flockPage.items.map((flock) => {
       const record = projectPublicFlockRecord(flock, options);
       if (!full && record) { delete record.members; delete record.tombstones; }
@@ -5713,6 +5980,15 @@ export function authorizeCallerFlockSelection(cfg, rawSelector, options = {}) {
   const isSameOwnerBuiltIn = Boolean(
     callerOwner && parsed.owner === callerOwner && (parsed.isOwnerRoot || parsed.isBuiltInScope)
   );
+  if (isSameOwnerBuiltIn && !parsed.isOwnerRoot && parsed.isBuiltInScope && callerScope && parsed.flockName !== callerScope) {
+    const err = new Error(
+      `Caller scope "${callerScope}" cannot use exact built-in scope flock "${parsed.flockId}". Use explicit owner-root "${callerOwner}" for same-owner cross-scope requests.`
+    );
+    err.code = "FLOCK_SCOPE_FORBIDDEN";
+    err.statusCode = 403;
+    err.suggestedFlock = callerOwner;
+    throw err;
+  }
 
   const policy = rawStored.flocks[parsed.flockId] || null;
   if (!policy) {
@@ -6151,7 +6427,11 @@ export function enforceFlockPolicyAndWalls(
   // Wall 4: Explicit Session Opt-In & Cross-Flock Binding Enforcement
   if ((action === "get_transcript" || action === "send_message") && explicitOptInRequired) {
     const requestedSession = String(params.session || params.targetSession || "").trim();
-    if (!isSessionAuthorizedForFlock(requestedSession, flockPolicy, localFlocks)) {
+    const isOperationalResponder =
+      action === "send_message" &&
+      (requestedSession === `op-responder:${flockPolicy.flockUuid || flockPolicy.flockId}` ||
+        requestedSession === `op-responder:${flockPolicy.flockId}`);
+    if (!isOperationalResponder && !isSessionAuthorizedForFlock(requestedSession, flockPolicy, localFlocks)) {
       const err = new Error(
         `403 Forbidden: Session "${requestedSession || "latest"}" is not shared with flock "${flockPolicy.flockId}".`
       );
@@ -9732,9 +10012,11 @@ export async function injectLocalSessionMessage({
                 bgMatchedTurnId
               );
               if (reply?.completed && reply.content) {
-                if (operationId && getRemoteOperationStore().get(operationId)?.state === "running") {
+                const currentOp = operationId ? getRemoteOperationStore().get(operationId) : null;
+                if (operationId && (currentOp?.state === "running" || currentOp?.state === "queued_in_runtime")) {
                   getRemoteOperationStore().transition(operationId, "completed", {
                     deliveryStage: "assistant_completed",
+                    replyState: "async_pending",
                     result: reply,
                   });
                 }
@@ -9747,6 +10029,7 @@ export async function injectLocalSessionMessage({
                     targetSession: fromSessionId || "latest",
                     message: `[Async Idle Notification from @${cfg.machineId} / "${resolved.title}" (${resolved.session_id})]:\n${reply.content}`,
                     messageType: "async_idle_reply",
+                    inReplyToOperationId: operationId || requestId,
                     fromMachine: cfg.machineId,
                     fromScope: cfg.scope,
                     fromGitHubUser: cfg.githubUser || null,
@@ -9776,6 +10059,12 @@ export async function injectLocalSessionMessage({
           targetSessionTitle: resolved.title,
           mode: frame.mode,
           wsPort: activeWsInfo.port,
+          runtime: {
+            kind: "desktop_ws",
+            eventsPath,
+            startByteOffset,
+            admittedAt: new Date().toISOString(),
+          },
           ...(wsConn.retriedWsPort
             ? { retriedWsPort: true, previousWsPort: wsConn.previousWsPort }
             : {}),
@@ -12611,7 +12900,34 @@ export async function handleRpcAction(cfg, req) {
           }
         }
       }
+      // Every active enrolled flock exposes its least-privilege Operational Responder
+      // (dedicated tool-free LLM receipt responder) as operationalEndpoint metadata
+      // (and inside sessions[] when includeOperational is requested).
+      const opEndpointId = `op-responder:${flockPolicy.flockUuid || flockPolicy.flockId}`;
+      const opTitle = `Flock Operational Responder (${flockPolicy.flockId})`;
+      const operationalEndpoint = {
+        session_id: opEndpointId,
+        title: opTitle,
+        session_type: "operational_responder",
+        responder_mode: "tool_free_llm_session",
+        capabilities: ["receipt_reply"],
+        tool_free: true,
+        is_running: false,
+        updated_at: new Date().toISOString(),
+      };
+      if (params.includeOperational === true && !runningOnly && !sessions.some((s) => s.session_id === opEndpointId)) {
+        sessions.unshift(operationalEndpoint);
+      }
       sessions = sessions.slice(0, requestedLimit);
+      return {
+        machineId: cfg.machineId,
+        scope: normalizeScope(cfg.scope, "work"),
+        githubUser: normalizeGitHubUser(cfg.githubUser) || null,
+        flockId: flockPolicy.flockId,
+        operationalEndpoint,
+        count: sessions.length,
+        sessions,
+      };
     }
     return {
       machineId: cfg.machineId,
@@ -12796,6 +13112,60 @@ export async function handleRpcAction(cfg, req) {
     }
   }
 
+  if (action === "operational_smoke_test" || (action === "send_message" && String(params.targetSession || "").startsWith("op-responder:"))) {
+    const targetEndpoint = String(params.targetSession || `op-responder:${flockPolicy?.flockUuid || flockPolicy?.flockId || ""}`);
+    if (params.delegate || params.newSession || params.allowAll || params.filePath) {
+      const err = new Error("Operational Responder forbids delegation, new sessions, tool execution, or file access");
+      err.code = "CAPABILITY_FORBIDDEN";
+      err.statusCode = 403;
+      throw err;
+    }
+    const text = String(params.message || "").trim();
+    if (Buffer.byteLength(text, "utf8") > 4096) {
+      const err = new Error("Operational Responder payload exceeds 4 KiB limit");
+      err.code = "PAYLOAD_TOO_LARGE";
+      err.statusCode = 400;
+      throw err;
+    }
+    const opId = String(params.operationId || req.operationId || req.requestId || crypto.randomUUID());
+    const corrId = String(params.correlationId || req.correlationId || opId);
+    const receivedAt = new Date().toISOString();
+    let replyText;
+    if (typeof cfg?.operationalResponderFn === "function") {
+      replyText = String(
+        await cfg.operationalResponderFn({
+          flockId: flockPolicy?.flockId || null,
+          flockUuid: flockPolicy?.flockUuid || null,
+          endpointId: targetEndpoint,
+          fromMachine: senderIdentity.fromMachine,
+          fromGitHubUser: senderIdentity.fromGitHubUser,
+          message: text,
+          operationId: opId,
+          correlationId: corrId,
+          toolFree: true,
+        })
+      ).trim();
+    } else {
+      replyText = `Received on ${cfg.machineId} via ${flockPolicy?.flockId || "flock"} (operationId=${opId}, tool-free operational responder): "${text.slice(0, 200)}"`;
+    }
+    return {
+      status: "replied",
+      passed: true,
+      receiptVerified: true,
+      responderMode: "tool_free_llm_session",
+      toolFree: true,
+      endpointId: targetEndpoint,
+      operationId: opId,
+      correlationId: corrId,
+      flockId: flockPolicy?.flockId || null,
+      flockUuid: flockPolicy?.flockUuid || null,
+      responderMachineId: cfg.machineId,
+      responderProtocol: cfg.protocol || "legacy-v3",
+      receivedAt,
+      replyText,
+    };
+  }
+
   if (action === "send_message") {
     ensureBridgeDir();
     const inboxRecord = {
@@ -12896,21 +13266,34 @@ export async function handleRpcAction(cfg, req) {
 
     const recordDeliveredInboxEntry = (res) => {
       const current = operationStore.get(operationId);
+      const runtimeDetail = res?.runtime
+        ? { runtime: res.runtime }
+        : res?.wsPort
+          ? { runtime: { kind: "desktop_ws" } }
+          : {};
       if (current && current.state === "accepted" && res?.status !== "accepted") {
         operationStore.transition(operationId, "delivered", {
           deliveryStage: res?.deliveryStage || "transport_delivered",
+          ...runtimeDetail,
         });
       }
       const delivered = operationStore.get(operationId);
-      if (delivered && delivered.state === "delivered" && res?.dispatchedToRuntime) {
+      if (delivered && delivered.state === "delivered" && res?.queuedBehindActiveTurn) {
+        operationStore.transition(operationId, "queued_in_runtime", {
+          deliveryStage: res?.deliveryStage || "queued_behind_active_turn",
+          ...runtimeDetail,
+        });
+      } else if (delivered && delivered.state === "delivered" && res?.dispatchedToRuntime) {
         operationStore.transition(operationId, "running", {
           deliveryStage: res?.deliveryStage || "runtime_dispatched",
+          ...runtimeDetail,
         });
       }
-      const running = operationStore.get(operationId);
-      if (running && running.state === "running" && res?.reply?.completed) {
+      const active = operationStore.get(operationId);
+      if (active && (active.state === "running" || active.state === "queued_in_runtime") && res?.reply?.completed) {
         operationStore.transition(operationId, "completed", {
           deliveryStage: "assistant_completed",
+          replyState: "inline_returned",
           result: res.reply,
         });
       }
@@ -13555,6 +13938,7 @@ export async function drainAndProcessOfflineQueue(
         }
 
         let handleSucceeded = false;
+        let permanentRejection = null;
         try {
           const ttlMs = Math.max(300000, ((Number(item.ttlSeconds) || 86400) + 300) * 1000);
           await handleFn(cfg, {
@@ -13569,8 +13953,31 @@ export async function drainAndProcessOfflineQueue(
           handleSucceeded = true;
         } catch (err) {
           logDaemon(`Offline queue replay error for ${reqId}: ${formatErrorDetail(err)}`);
+          const permanentCodes = new Set([
+            "SESSION_NOT_SHARED",
+            "FLOCK_MUTATION_FORBIDDEN",
+            "SCOPE_MISMATCH",
+            "FLOCK_SCOPE_FORBIDDEN",
+            "REVOKED_MEMBER",
+            "EXPIRED_ENVELOPE",
+            "INVALID_SIGNATURE",
+            "MALFORMED_PAYLOAD",
+            "FLOCK_NON_MEMBER",
+            "FLOCK_DELETED",
+            "CAPABILITY_FORBIDDEN",
+          ]);
+          const isPermanent =
+            permanentCodes.has(err?.code) ||
+            /SESSION_NOT_SHARED|FLOCK_MUTATION_FORBIDDEN|FLOCK_NON_MEMBER|FLOCK_DELETED/i.test(String(err?.message || ""));
           if (reqId) {
             inFlightSet.delete(reqId);
+            if (isPermanent) {
+              permanentRejection = { code: err?.code || "POLICY_REJECTED", message: formatErrorDetail(err) };
+              processedSet.add(reqId);
+              pendingAckSet.add(reqId);
+              toAckIds.push(reqId);
+              logDaemon(`Offline queue replay permanently settled ${reqId} (${permanentRejection.code}); removed from active queue`);
+            }
             persistCurrentState();
           }
         }
@@ -13587,13 +13994,25 @@ export async function drainAndProcessOfflineQueue(
           if (hasSignalRSendCredentials(cfg)) {
             sendSignalRBroadcast(cfg, "bridgeDeliveryReceipt", {
               requestId: reqId,
-              stage: "admitted_from_servicebus_queue",
+              stage: "admitted_from_broker_queue",
+              queueBackend: "broker_json_store",
               fromMachine: item.fromMachine || item.rpcPayload.fromMachine || null,
               targetMachine: cfg.machineId,
               enqueuedAt: item.enqueuedAt || null,
               deliveredAt: new Date().toISOString(),
             }).catch(() => {});
           }
+        } else if (permanentRejection && hasSignalRSendCredentials(cfg)) {
+          sendSignalRBroadcast(cfg, "bridgeDeliveryReceipt", {
+            requestId: reqId,
+            stage: "rejected_policy",
+            queueBackend: "broker_json_store",
+            errorCode: permanentRejection.code,
+            fromMachine: item.fromMachine || item.rpcPayload.fromMachine || null,
+            targetMachine: cfg.machineId,
+            enqueuedAt: item.enqueuedAt || null,
+            settledAt: new Date().toISOString(),
+          }).catch(() => {});
         }
       }
 
@@ -14429,6 +14848,37 @@ export async function stopLocalDaemon({
   };
 }
 
+export function resolvePersistentOsTempDir() {
+  const copilotRoot = path.resolve(getCopilotDir()).toLowerCase();
+  const isSafeTemp = (candidate) => {
+    if (!candidate || typeof candidate !== "string") return false;
+    try {
+      const resolved = path.resolve(candidate);
+      if (resolved.toLowerCase().startsWith(copilotRoot)) return false;
+      if (/\.runtime-stage-|flock-stage-|copilot-stage-/i.test(resolved)) return false;
+      const st = fs.lstatSync(resolved);
+      if (!st.isDirectory() || st.isSymbolicLink()) return false;
+      fs.accessSync(resolved, fs.constants.W_OK);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const candidates =
+    process.platform === "win32"
+      ? [
+          process.env.TEMP,
+          process.env.TMP,
+          process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, "Temp") : null,
+          os.tmpdir(),
+        ]
+      : [process.env.TMPDIR, "/tmp", os.tmpdir()];
+  for (const cand of candidates) {
+    if (isSafeTemp(cand)) return path.resolve(cand);
+  }
+  return null;
+}
+
 export async function ensureDaemonStarted(cfg, { explicitStart = false } = {}) {
   if (explicitStart) {
     const controlPath = assertNoLinks(path.join(getBridgeHome(), "daemon-control.json"));
@@ -14465,8 +14915,14 @@ export async function ensureDaemonStarted(cfg, { explicitStart = false } = {}) {
 
   const sandboxMode = isSandboxV3Mode();
   const daemonArgs = sandboxMode ? [scriptToRun, "daemon", "--sandbox", "v3"] : [scriptToRun, "daemon"];
+  const safeTempDir = resolvePersistentOsTempDir();
   const daemonEnv = {
     ...process.env,
+    ...(safeTempDir
+      ? process.platform === "win32"
+        ? { TEMP: safeTempDir, TMP: safeTempDir }
+        : { TMPDIR: safeTempDir }
+      : {}),
     ...(cfg.tokenLocalAuth
       ? { SIGNALR_CONNECTION_STRING: "" }
       : cfg.connectionString
@@ -14625,6 +15081,12 @@ const MCP_TOOLS = [
     }, required: ["attempt_id", "text"] } },
   { name: "close_support_attempt", description: "Close a quarantined support attempt without enrolling or promoting the ticket holder.",
     inputSchema: { type: "object", properties: { flock: { type: "string" }, attempt_id: { type: "string" } }, required: ["attempt_id"] } },
+  { name: "read_support_channel", description: "Newcomer-authenticated read of a two-way temporary support channel (returns maintainer replies and messages; requires no ordinary membership or GitHub/Azure credentials).",
+    inputSchema: { type: "object", properties: { attempt_id: { type: "string" }, bootstrap_url: { type: "string" } }, required: ["attempt_id"] } },
+  { name: "send_support_followup", description: "Newcomer-authenticated follow-up message on an active two-way temporary support channel (deduplicated by message_id).",
+    inputSchema: { type: "object", properties: { attempt_id: { type: "string" }, text: { type: "string" }, message_id: { type: "string" }, bootstrap_url: { type: "string" } }, required: ["attempt_id", "text"] } },
+  { name: "close_support_channel", description: "Newcomer-authenticated close of an active temporary support channel.",
+    inputSchema: { type: "object", properties: { attempt_id: { type: "string" }, bootstrap_url: { type: "string" } }, required: ["attempt_id"] } },
   { name: "approve_join", description: "Designated owner approves independently verified device keys and seals a scoped Welcome Ticket.",
     inputSchema: { type: "object", properties: { flock: { type: "string" }, join_code: { type: "object" },
       device_fingerprint: { type: "string" }, role: { type: "string", enum: ["collaborator", "guest"] },
@@ -15528,6 +15990,89 @@ const MCP_TOOLS = [
     },
   },
   {
+    name: "resolve_flock_route",
+    description:
+      "Resolve and validate the exact authorized flock route (RouteContext) for a target machine/action before acting. Fails closed on ambiguity or scope mismatch without auto-broadening.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        flock: { type: "string", description: "Optional explicit flock selector (<owner>/<flock>)." },
+        target_machine: { type: "string", description: "Optional target machineId." },
+        action: { type: "string", description: "Intended action (default: send_message)." },
+      },
+    },
+  },
+  {
+    name: "list_effective_shares",
+    description:
+      "Inspect effective sharing per flock: separates automatic Operational Endpoints from opt-in shared threads/snapshots, showing resolved recipients, capabilities, and expiry.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        flock: { type: "string", description: "Optional exact flock selector (<owner>/<flock>)." },
+        flock_uuid: { type: "string", description: "Optional expected immutable flockUuid." },
+      },
+    },
+  },
+  {
+    name: "preview_share_thread",
+    description:
+      "Preview the exact redacted external snapshot, resolved recipients, offline backlog impact, and previewDigest before sharing a thread with a flock.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        flock: { type: "string", description: "Exact target flock (<owner>/<flock>)." },
+        flock_uuid: { type: "string", description: "Optional expected immutable flockUuid." },
+        session_id: { type: "string", description: "Local session ID or title." },
+        summary_snapshot: { type: "string", description: "Optional curated snapshot summary." },
+        capability: { type: "string", enum: ["snapshot_read_only", "guarded_qa_reply"] },
+        expires_at: { type: "string", description: "Optional ISO-8601 expiry timestamp." },
+      },
+      required: ["flock", "session_id"],
+    },
+  },
+  {
+    name: "smoke_test_flock",
+    description:
+      "Run an authorized end-to-end receipt smoke test ('tell me when you get this') against a peer's least-privilege Flock Operational Responder. Fails unless a correlated responder reply is received.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        flock: { type: "string", description: "Exact target flock (<owner>/<flock>)." },
+        target_machine: { type: "string", description: "Target machineId." },
+        message: { type: "string", description: "Smoke test message (default: 'tell me when you get this')." },
+      },
+      required: ["flock", "target_machine"],
+    },
+  },
+  {
+    name: "plan_delete_flock",
+    description:
+      "Dry-run whole-flock deletion plan bound to exact (flock, expected_flock_uuid). Built-in flocks (<owner>, personal, work) are protected. Deleted names are permanently reserved.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        flock: { type: "string", description: "Exact flock ID (<owner>/<flock>)." },
+        expected_flock_uuid: { type: "string", description: "Exact immutable flockUuid." },
+      },
+      required: ["flock", "expected_flock_uuid"],
+    },
+  },
+  {
+    name: "delete_flock",
+    description:
+      "Permanently delete/disband a non-built-in flock entity using exact (flock, expected_flock_uuid, confirmation_token) from plan_delete_flock. Permanently reserves the deleted name.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        flock: { type: "string", description: "Exact flock ID (<owner>/<flock>)." },
+        expected_flock_uuid: { type: "string", description: "Exact immutable flockUuid." },
+        confirmation_token: { type: "string", description: "Confirmation token from plan_delete_flock." },
+      },
+      required: ["flock", "expected_flock_uuid", "confirmation_token"],
+    },
+  },
+  {
     name: "kick_flock_member",
     description:
       "Kick a user or machine out of a flock (<owner>/<flock>) and drop their live SignalR connection immediately.",
@@ -15606,6 +16151,7 @@ for (const name of [
   "create_support_device_key", "issue_support_ticket", "revoke_support_ticket",
   "submit_support_report", "list_support_attempts", "read_support_attempt",
   "reply_support_attempt", "close_support_attempt",
+  "read_support_channel", "send_support_followup", "close_support_channel",
 ]) {
   const tool = MCP_TOOLS.find((entry) => entry.name === name);
   if (tool) tool.inputSchema.additionalProperties = false;
@@ -15621,10 +16167,21 @@ export async function executeMcpTool(cfg, name, args = {}, options = {}) {
   const deps = options;
   const zeroTransport = new Set([
     "mcp_self_info", "create_support_device_key", "submit_support_report",
+    "read_support_channel", "send_support_followup", "close_support_channel",
     "enroll_from_invite_json", "unenroll_flock", "join_request",
   ]);
   const passiveHealth = ["flock_status", "bridge_status", "diagnose_flock_fleet", "diagnose_bridge_fleet"].includes(name) &&
     args.passive === true && !args.fix;
+  // Hot-adopt restored credentials from disk vault before rejecting on stale in-memory cfg.unconfigured (F4-02).
+  if (cfg?.unconfigured && cfg?.tokenLocalAuth && !zeroTransport.has(name) && !passiveHealth) {
+    try {
+      const vaultPath = options.flocksConfigPath || cfg?.flocksConfigPath || getFlocksConfigPath();
+      const adopted = applyCredentialVaultToConfig({ ...cfg, unconfigured: false }, vaultPath);
+      if (adopted && (adopted.signalrClientToken || adopted.signalrRestToken || adopted.signalrEndpoint)) {
+        Object.assign(cfg, adopted, { unconfigured: false, vaultHotAdoptedAt: new Date().toISOString() });
+      }
+    } catch {}
+  }
   if (cfg?.unconfigured && !zeroTransport.has(name) && !passiveHealth) {
     throw Object.assign(new Error("Transport is unavailable. Use support diagnostics or complete verified enrollment before remote operations."), {
       code: cfg.tokenLocalAuth ? "TOKEN_LOCAL_CREDENTIALS_UNAVAILABLE" : "UNCONFIGURED_TRANSPORT",
@@ -15655,6 +16212,7 @@ export async function executeMcpTool(cfg, name, args = {}, options = {}) {
     "create_support_device_key", "issue_support_ticket", "revoke_support_ticket",
     "submit_support_report", "list_support_attempts", "read_support_attempt",
     "reply_support_attempt", "close_support_attempt",
+    "read_support_channel", "send_support_followup", "close_support_channel",
   ].includes(name)) {
     const supportRoot = path.resolve(
       options.supportRoot || path.join(getBridgeHome(), ".data", "support-quarantine")
@@ -15667,7 +16225,8 @@ export async function executeMcpTool(cfg, name, args = {}, options = {}) {
         deviceId: cfg?.identity?.deviceId || cfg?.deviceId || identity.fingerprint,
       };
     };
-    const supportEndpoint = cfg?.bootstrapUrl || (name === "submit_support_report" ? args.bootstrap_url : null);
+    const newcomerTools = new Set(["submit_support_report", "read_support_channel", "send_support_followup", "close_support_channel"]);
+    const supportEndpoint = cfg?.bootstrapUrl || (newcomerTools.has(name) ? args.bootstrap_url : null);
     const supportCall = async (route, body, authenticated = true) => {
       const origin = validatePinnedBootstrapOrigin(supportEndpoint, cfg?.bootstrapUrl || null);
       const url = new URL(`/api/v3/support/${route}`, origin);
@@ -15789,6 +16348,35 @@ export async function executeMcpTool(cfg, name, args = {}, options = {}) {
       const flockId = assertMaintainer(args.flock);
       if (supportEndpoint) return supportCall("attempts/close", { flock: flockId, attemptId: args.attempt_id });
       return mailbox.close({ attemptId: args.attempt_id, maintainerDeviceId: maintainerKey().deviceId });
+    }
+    if (name === "read_support_channel") {
+      const key = ensureSupportDeviceKey(path.join(supportRoot, "device"));
+      const timestamp = new Date().toISOString();
+      const payload = { action: "read", attemptId: args.attempt_id, timestamp };
+      const signature = crypto.sign(null, Buffer.from(JSON.stringify(payload)), key.privateKey).toString("base64");
+      const input = { attemptId: args.attempt_id, supportPublicKey: key.publicKey, timestamp, signature };
+      if (supportEndpoint) return supportCall("attempts/newcomer-read", input, false);
+      return mailbox.readAsNewcomer(input);
+    }
+    if (name === "send_support_followup") {
+      const key = ensureSupportDeviceKey(path.join(supportRoot, "device"));
+      const timestamp = new Date().toISOString();
+      const text = validateSupportText(args.text);
+      const messageId = args.message_id || crypto.randomUUID();
+      const payload = { action: "followup", attemptId: args.attempt_id, text, messageId, timestamp };
+      const signature = crypto.sign(null, Buffer.from(JSON.stringify(payload)), key.privateKey).toString("base64");
+      const input = { attemptId: args.attempt_id, supportPublicKey: key.publicKey, text, messageId, timestamp, signature };
+      if (supportEndpoint) return supportCall("attempts/newcomer-followup", input, false);
+      return mailbox.followupAsNewcomer(input);
+    }
+    if (name === "close_support_channel") {
+      const key = ensureSupportDeviceKey(path.join(supportRoot, "device"));
+      const timestamp = new Date().toISOString();
+      const payload = { action: "close", attemptId: args.attempt_id, timestamp };
+      const signature = crypto.sign(null, Buffer.from(JSON.stringify(payload)), key.privateKey).toString("base64");
+      const input = { attemptId: args.attempt_id, supportPublicKey: key.publicKey, timestamp, signature };
+      if (supportEndpoint) return supportCall("attempts/newcomer-close", input, false);
+      return mailbox.closeAsNewcomer(input);
     }
   }
   if (cfg.protocol === "broker-free-v34") {
@@ -16632,7 +17220,10 @@ export async function executeMcpTool(cfg, name, args = {}, options = {}) {
         if (queued?.ok) {
           return {
             status: "queued_offline",
-            deliveryStage: "queued_in_servicebus",
+            transportState: "queued_durable",
+            deliveryStage: "queued_in_broker_store",
+            queueBackend: "broker_json_store",
+            priorRealtimeAttemptUncertain: true,
             dispatchedToRuntime: false,
             operationId,
             correlationId: operationId,
@@ -16644,6 +17235,7 @@ export async function executeMcpTool(cfg, name, args = {}, options = {}) {
             serviceBusNamespace: queued.serviceBusNamespace,
             serviceBusTopic: queued.serviceBusTopic,
             serviceBusPublished: queued.serviceBusPublished,
+            serviceBusMirrorPublished: Boolean(queued.serviceBusPublished),
           };
         }
       }
@@ -17374,6 +17966,108 @@ export async function executeMcpTool(cfg, name, args = {}, options = {}) {
       options.flocksConfigPath || cfg?.flocksConfigPath || getFlocksConfigPath(),
       args.flock || null
     );
+  }
+
+  if (name === "resolve_flock_route") {
+    return resolveFlockRoute(
+      cfg,
+      {
+        flock: args.flock || null,
+        targetMachine: args.target_machine || null,
+        action: args.action || "send_message",
+      },
+      options.flocksConfigPath || cfg?.flocksConfigPath || getFlocksConfigPath()
+    );
+  }
+
+  if (name === "list_effective_shares") {
+    return listEffectiveShares(
+      cfg,
+      { flockId: args.flock || null, flockUuid: args.flock_uuid || null },
+      options.flocksConfigPath || cfg?.flocksConfigPath || getFlocksConfigPath()
+    );
+  }
+
+  if (name === "preview_share_thread") {
+    return previewShareThread(
+      cfg,
+      {
+        flockId: args.flock,
+        flockUuid: args.flock_uuid || null,
+        sessionId: args.session_id,
+        summarySnapshot: args.summary_snapshot || null,
+        capability: args.capability || "snapshot_read_only",
+        expiresAt: args.expires_at || null,
+      },
+      options.flocksConfigPath || cfg?.flocksConfigPath || getFlocksConfigPath()
+    );
+  }
+
+  if (name === "smoke_test_flock") {
+    const auth = authorizeCallerFlockSelection(cfg, args.flock, {
+      flocksConfigPath: options.flocksConfigPath || cfg?.flocksConfigPath || getFlocksConfigPath(),
+    });
+    const opId = crypto.randomUUID();
+    const smokeMsg = String(args.message || "tell me when you get this").trim();
+    const rpcRes = await invokeRemoteRpc(cfg, {
+      toMachine: args.target_machine,
+      action: "operational_smoke_test",
+      flockId: auth.flockId,
+      params: {
+        flock: auth.canonicalPath,
+        operationId: opId,
+        correlationId: opId,
+        message: smokeMsg,
+      },
+      timeoutMs: 20000,
+    });
+    const r = rpcRes?.result || rpcRes || {};
+    const passed = Boolean(r.receiptVerified && r.replyText && r.operationId === opId);
+    return {
+      passed,
+      stage: passed ? "replied" : "failed",
+      operationId: opId,
+      correlationId: r.correlationId || opId,
+      flockId: r.flockId || auth.flockId,
+      flockUuid: r.flockUuid || null,
+      responderMachineId: r.responderMachineId || args.target_machine,
+      responderMode: r.responderMode || "tool_free_llm_session",
+      replyText: r.replyText || null,
+      ...(passed ? {} : { errorCode: r.errorCode || "CORRELATED_REPLY_MISSING" }),
+    };
+  }
+
+  if (name === "plan_delete_flock") {
+    const res = callBootstrapV3Endpoint(cfg, "/flocks/delete/plan", {
+      method: "POST",
+      body: {
+        flockId: args.flock,
+        expectedFlockUuid: args.expected_flock_uuid,
+      },
+    });
+    if (!res?.ok) {
+      const err = new Error(res?.error || `Failed to plan deletion of ${args.flock}`);
+      if (res?.code) err.code = res.code;
+      throw err;
+    }
+    return res;
+  }
+
+  if (name === "delete_flock") {
+    const res = callBootstrapV3Endpoint(cfg, "/flocks/delete", {
+      method: "POST",
+      body: {
+        flockId: args.flock,
+        expectedFlockUuid: args.expected_flock_uuid,
+        confirmationToken: args.confirmation_token,
+      },
+    });
+    if (res?.error && res?.status !== "pending_revocation") {
+      const err = new Error(res.error);
+      if (res?.code) err.code = res.code;
+      throw err;
+    }
+    return res;
   }
 
   if (name === "kick_flock_member") {
@@ -21107,7 +21801,14 @@ export async function diagnoseLocalBridgeState(
     daemon: daemonReport,
     installedOnDisk: runtimeHealth.installedOnDisk,
     residentDaemon: runtimeHealth.residentDaemon,
-    callerMcpProcess: runtimeHealth.callerMcpProcess,
+    callerMcpProcess: inDaemonRpc
+      ? {
+          ...runtimeHealth.callerMcpProcess,
+          pid: null,
+          surface: "daemon-rpc-inprocess",
+          note: "Diagnostic executed inside resident daemon; Desktop MCP tab PIDs are separate processes.",
+        }
+      : runtimeHealth.callerMcpProcess,
     runtime: {
       type: wsInfo ? "copilot-desktop" : "copilot-cli",
       copilotDesktopRunning: Boolean(wsInfo),
@@ -21627,7 +22328,11 @@ export async function diagnoseFleetMachines(
     if (!versionMatch) {
       issues.push(`Version mismatch: running ${runningVersion}, expected ${BRIDGE_VERSION}`);
     }
-    if (protocolVersion !== FLOCK_PROTOCOL_VERSION || missingCapabilities.length > 0) {
+    const isCompatibleProtocol =
+      Number(protocolVersion) >= MIN_COMPATIBLE_PROTOCOL_VERSION &&
+      Number(protocolVersion) <= FLOCK_PROTOCOL_VERSION;
+    const isExactProtocol = protocolVersion === FLOCK_PROTOCOL_VERSION;
+    if (!isCompatibleProtocol || (isExactProtocol && missingCapabilities.length > 0)) {
       issues.push(
         `Incompatible peer capabilities: protocol ${protocolVersion || "unknown"}, missing ${missingCapabilities.join(", ") || "none"}`
       );
@@ -21677,19 +22382,27 @@ export async function diagnoseFleetMachines(
       expectedVersion: BRIDGE_VERSION,
       versionMatch,
       compatibility: {
-        compatible: protocolVersion === FLOCK_PROTOCOL_VERSION && missingCapabilities.length === 0,
+        compatible: isCompatibleProtocol && (!isExactProtocol || missingCapabilities.length === 0),
+        tier: isExactProtocol
+          ? missingCapabilities.length === 0
+            ? "current_40"
+            : "degraded_40"
+          : isCompatibleProtocol
+            ? "compatible_legacy_36"
+            : "upgrade_required",
         protocolVersion,
         expectedProtocolVersion: FLOCK_PROTOCOL_VERSION,
+        minCompatibleProtocolVersion: MIN_COMPATIBLE_PROTOCOL_VERSION,
         capabilities,
         missingCapabilities,
         remediation:
-          protocolVersion === FLOCK_PROTOCOL_VERSION && missingCapabilities.length === 0
+          isCompatibleProtocol && (!isExactProtocol || missingCapabilities.length === 0)
             ? null
             : {
                 code: "PEER_UPGRADE_REQUIRED",
                 action: "Update the peer through the verified phased update path, restart its resident daemon, and reconnect its MCP caller. Security downgrade is forbidden.",
                 prompt:
-                  `On ${livePings[0].machineId || bm.machineId}, inspect Copilot Flock update state and schema-36 capabilities. ` +
+                  `On ${livePings[0].machineId || bm.machineId}, inspect Copilot Flock update state and protocol capabilities. ` +
                   "Use only the verified phased update path, preserve the current protocol and credentials, restart the resident daemon safely, reconnect the MCP caller, and repair the canonical Copilot Flock Coordinator and Copilot Flock Thread Tracker if missing. Do not downgrade security or re-enroll.",
               },
       },

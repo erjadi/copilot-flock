@@ -1949,11 +1949,11 @@ const EMBEDDED_RUNTIME_MANIFEST_FALLBACK = (() => {
     operationsSha = hashRuntimeModule(fs.readFileSync(path.join(__lifecycleDir, "flock-operations.mjs")));
     supportSha = hashRuntimeModule(fs.readFileSync(path.join(__lifecycleDir, "flock-support.mjs")));
   } catch {}
-  const entrypointSha = "d01b42633b49c29057e86a3888fc55cedc43e3fe1170dc1d494c19981d500fbf";
+  const entrypointSha = "076ec1bc517e6242e409ecbd0adc1d6f34678dd55755f73356dc5128a44d01e1";
   const fallback = {
     type: "copilot-flock-runtime-manifest-v1",
     schema: 1,
-    version: "3.6.1",
+    version: "4.0.0",
     entrypoints: ["flock.mjs", "bridge.mjs"],
     files: {
       "bridge.mjs": {
@@ -1975,7 +1975,7 @@ const EMBEDDED_RUNTIME_MANIFEST_FALLBACK = (() => {
       },
       "flock-broker-free.mjs": {
         role: "companion",
-        sha256: "348d329d89947d1a29730f9bd82b0c3420dd97d671d021117d4d3728aab32770",
+        sha256: "64812650ecbd6435155f5b9ff34aec1a9b4994ebdaf8e3a467c933f154c4e9d5",
         imports: [
           "./flock-azure.mjs",
           "./flock-lifecycle.mjs",
@@ -2003,7 +2003,7 @@ const EMBEDDED_RUNTIME_MANIFEST_FALLBACK = (() => {
       },
       "flock-protocol.mjs": {
         role: "companion",
-        sha256: "75f2ddd34f0c67bb2f5aa9974ac88fc5e81531da6e6a46b50308fe94c2c89f87",
+        sha256: "412959258f898833dffb6ccec8bcdb5248d708af997c0521dce97e02d40243d1",
         imports: ["./flock-lifecycle.mjs"],
       },
       "flock-support.mjs": {

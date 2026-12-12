@@ -231,7 +231,7 @@ test("Gate8a genuinely reconciled personal/work hosts resolve root pins in memor
     assert.equal(receiver.fetches, 1, "A fresh authoritative cache avoids repeated broker calls");
     await assert.rejects(() => invoke(caller, receiver, "send_message", { flock: `owner/${receiver.cfg.scope}`,
       targetSession: "latest", message: "Wrong exact scope", dryRun: true }),
-    (error) => error.originalAuthorizationError?.code === "UNPINNED_PEER_KEY");
+    (error) => error.code === "FLOCK_SCOPE_FORBIDDEN" || error.originalAuthorizationError?.code === "UNPINNED_PEER_KEY");
     assert.equal(receiver.fetches, 1, "Explicit selectors must not use root-alias broker resolution");
   }
   hosts.forEach((host, index) => {

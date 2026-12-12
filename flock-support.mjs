@@ -327,25 +327,142 @@ export class SupportMailbox {
     if (!stored || stored.ticketDigest !== digest(canonical(ticket))) throw new Error("Support ticket is not trusted by this mailbox");
     if (stored.status !== "issued") throw new Error(`Support ticket is ${stored.status}; replay rejected`);
     const attemptId = crypto.randomUUID();
-    const now = iso(this.clock());
+    const nowMs = this.clock();
+    const now = iso(nowMs);
     stored.status = "redeemed";
     stored.updatedAt = now;
+    const channelExpiresAt = iso(nowMs + Math.min(this.retentionMs, 24 * 3600 * 1000));
     data.attempts[attemptId] = {
       flockId: ticket.body.flockId,
       attemptId,
       ticketId: ticket.body.ticketId,
       issuerDeviceId: ticket.body.issuerDeviceId,
       supportKeyFingerprint: ticket.body.supportKeyFingerprint,
+      supportPublicKey: String(supportPublicKey),
       state: "report_submitted",
       createdAt: now,
       updatedAt: now,
-      expiresAt: iso(this.clock() + this.retentionMs),
+      channelExpiresAt,
+      expiresAt: iso(nowMs + this.retentionMs),
       report: normalizedReport,
       replies: [],
+      messages: [
+        {
+          messageId: attemptId,
+          from: "newcomer",
+          text: normalizedReport.text,
+          createdAt: now,
+        },
+      ],
     };
     this.audit(data, "report_submitted", { attemptId, ticketId: ticket.body.ticketId });
     this.save(data);
     return safeAttempt(data.attempts[attemptId]);
+  }
+
+  assertNewcomer(attempt, { supportPublicKey, payload, signature }) {
+    if (!attempt) throw new Error("Unknown support attempt");
+    const pub = crypto.createPublicKey(String(supportPublicKey || ""));
+    if (pub.asymmetricKeyType !== "ed25519") throw new Error("Ed25519 support key required");
+    const pem = pub.export({ type: "spki", format: "pem" }).toString("utf8");
+    if (fingerprint(pem) !== attempt.supportKeyFingerprint) {
+      throw new Error("Support device key does not match attempt");
+    }
+    const ts = Date.parse(String(payload?.timestamp || ""));
+    if (!Number.isFinite(ts) || Math.abs(this.clock() - ts) > 300000) {
+      throw new Error("Support request timestamp outside skew window");
+    }
+    const ok = crypto.verify(
+      null,
+      Buffer.from(JSON.stringify(payload)),
+      pub,
+      Buffer.from(String(signature || ""), "base64")
+    );
+    if (!ok) throw new Error("Invalid support device signature");
+  }
+
+  readAsNewcomer({ attemptId, supportPublicKey, timestamp, signature }) {
+    const data = this.cleanup();
+    this.save(data);
+    const attempt = data.attempts[attemptId];
+    this.assertNewcomer(attempt, {
+      supportPublicKey,
+      payload: { action: "read", attemptId, timestamp },
+      signature,
+    });
+    return {
+      ...safeAttempt(attempt),
+      channelExpiresAt: attempt.channelExpiresAt || attempt.expiresAt,
+      messages: Array.isArray(attempt.messages) ? [...attempt.messages] : [],
+    };
+  }
+
+  followupAsNewcomer({ attemptId, supportPublicKey, text, messageId = null, timestamp, signature }) {
+    const data = this.cleanup();
+    const attempt = data.attempts[attemptId];
+    this.assertNewcomer(attempt, {
+      supportPublicKey,
+      payload: { action: "followup", attemptId, text, messageId: messageId || null, timestamp },
+      signature,
+    });
+    if (["closed", "revoked", "expired"].includes(attempt.state)) {
+      throw new Error(`Support attempt is ${attempt.state}`);
+    }
+    if (attempt.channelExpiresAt && Date.parse(attempt.channelExpiresAt) <= this.clock()) {
+      attempt.state = "expired";
+      attempt.updatedAt = iso(this.clock());
+      this.save(data);
+      throw new Error("Support channel has expired");
+    }
+    attempt.messages = Array.isArray(attempt.messages) ? attempt.messages : [];
+    const cleanText = boundedText(text, "followup.text");
+    const cleanMsgId = messageId ? String(messageId).trim().slice(0, 128) : crypto.randomUUID();
+    const existing = attempt.messages.find((m) => m.messageId === cleanMsgId);
+    if (existing) {
+      return {
+        ...safeAttempt(attempt),
+        deduplicated: true,
+        channelExpiresAt: attempt.channelExpiresAt || attempt.expiresAt,
+        messages: [...attempt.messages],
+      };
+    }
+    if (attempt.messages.length >= 25) throw new Error("Support message quota exceeded");
+    const now = iso(this.clock());
+    attempt.messages.push({
+      messageId: cleanMsgId,
+      from: "newcomer",
+      text: cleanText,
+      createdAt: now,
+    });
+    attempt.state = "active";
+    attempt.updatedAt = now;
+    this.audit(data, "newcomer_followup", { attemptId, messageId: cleanMsgId });
+    this.save(data);
+    return {
+      ...safeAttempt(attempt),
+      deduplicated: false,
+      channelExpiresAt: attempt.channelExpiresAt || attempt.expiresAt,
+      messages: [...attempt.messages],
+    };
+  }
+
+  closeAsNewcomer({ attemptId, supportPublicKey, timestamp, signature }) {
+    const data = this.cleanup();
+    const attempt = data.attempts[attemptId];
+    this.assertNewcomer(attempt, {
+      supportPublicKey,
+      payload: { action: "close", attemptId, timestamp },
+      signature,
+    });
+    attempt.state = "closed";
+    attempt.updatedAt = iso(this.clock());
+    this.audit(data, "attempt_closed_by_newcomer", { attemptId });
+    this.save(data);
+    return {
+      ...safeAttempt(attempt),
+      channelExpiresAt: attempt.channelExpiresAt || attempt.expiresAt,
+      messages: Array.isArray(attempt.messages) ? [...attempt.messages] : [],
+    };
   }
 
   assertMaintainer(attempt, maintainerDeviceId) {
@@ -382,11 +499,19 @@ export class SupportMailbox {
     this.assertMaintainer(attempt, maintainerDeviceId);
     if (["closed", "revoked", "expired"].includes(attempt.state)) throw new Error(`Support attempt is ${attempt.state}`);
     if (attempt.replies.length >= 10) throw new Error("Support reply quota exceeded");
-    attempt.replies.push({
+    const replyEntry = {
       replyId: crypto.randomUUID(),
       from: "maintainer",
       text: boundedText(text, "reply.text"),
       createdAt: iso(this.clock()),
+    };
+    attempt.replies.push(replyEntry);
+    attempt.messages = Array.isArray(attempt.messages) ? attempt.messages : [];
+    attempt.messages.push({
+      messageId: replyEntry.replyId,
+      from: "maintainer",
+      text: replyEntry.text,
+      createdAt: replyEntry.createdAt,
     });
     attempt.state = "maintainer_replied";
     attempt.updatedAt = iso(this.clock());

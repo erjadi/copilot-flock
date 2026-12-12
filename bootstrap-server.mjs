@@ -948,12 +948,13 @@ export function loadV3FlockStore(customPath = V3_FLOCKS_PATH) {
       if (parsed && typeof parsed.flocks === "object") {
         return {
           flocks: parsed.flocks || {},
+          deletedFlocks: parsed.deletedFlocks || {},
           nonces: parsed.nonces || {},
         };
       }
     }
   } catch {}
-  return { flocks: {}, nonces: {} };
+  return { flocks: {}, deletedFlocks: {}, nonces: {} };
 }
 
 export function saveV3FlockStore(store, customPath = V3_FLOCKS_PATH) {
@@ -965,7 +966,12 @@ export function saveV3FlockStore(store, customPath = V3_FLOCKS_PATH) {
     }
   }
   fs.mkdirSync(path.dirname(customPath), { recursive: true });
-  atomicJson(customPath, { flocks: store.flocks || {}, nonces, updatedAt: new Date(now).toISOString() });
+  atomicJson(customPath, {
+    flocks: store.flocks || {},
+    deletedFlocks: store.deletedFlocks || {},
+    nonces,
+    updatedAt: new Date(now).toISOString(),
+  });
 }
 
 function buildFlockHubName(flockUuid, { sandbox = false, isGuestPass = false } = {}) {
@@ -988,6 +994,14 @@ function ensureFlockRecord(
   }
 ) {
   const key = String(flockId).toLowerCase();
+  if (store.deletedFlocks?.[key]) {
+    const err = new Error(
+      `Flock name "${key}" was permanently deleted and is reserved (deletedFlockUuid: ${store.deletedFlocks[key].flockUuid})`
+    );
+    err.code = "FLOCK_NAME_PERMANENTLY_RESERVED";
+    err.statusCode = 409;
+    throw err;
+  }
   if (!store.flocks[key]) {
     const flockUuid = crypto.randomUUID();
     store.flocks[key] = {
@@ -1805,6 +1819,253 @@ export async function createV3FlockInvite(
   });
 }
 
+function buildDeleteConfirmationToken(flock) {
+  return crypto
+    .createHash("sha256")
+    .update(`copilot-flock-delete-v4|${flock.flockId}|${flock.flockUuid}|${Number(flock.rosterEpoch) || 1}`)
+    .digest("hex")
+    .slice(0, 32);
+}
+
+export async function kickV3FlockMemberGuarded(
+  {
+    callerGitHubUser,
+    callerGitHubUserId,
+    flockId,
+    expectedFlockUuid,
+    targetUser = null,
+    targetGitHubUserId = null,
+    targetDeviceId = null,
+    targetMachineId = null,
+  },
+  options = {}
+) {
+  const storePath = options.storePath || V3_FLOCKS_PATH;
+  const parsed = parseFlockAddress(flockId, callerGitHubUser);
+  if (!expectedFlockUuid || typeof expectedFlockUuid !== "string") {
+    const err = new Error("Guarded member removal requires expectedFlockUuid");
+    err.code = "FLOCK_UUID_REQUIRED";
+    err.statusCode = 400;
+    throw err;
+  }
+  const store = loadV3FlockStore(storePath);
+  const f = store.flocks[parsed.flockId];
+  if (!f) {
+    const err = new Error(`Flock "${parsed.flockId}" not found`);
+    err.code = "FLOCK_NOT_FOUND";
+    err.statusCode = 404;
+    throw err;
+  }
+  if (String(f.flockUuid) !== String(expectedFlockUuid).trim()) {
+    const err = new Error(
+      `Flock UUID mismatch for "${parsed.flockId}": expected "${expectedFlockUuid}"`
+    );
+    err.code = "FLOCK_UUID_MISMATCH";
+    err.statusCode = 409;
+    throw err;
+  }
+  return await kickV3FlockMember(
+    {
+      callerGitHubUser,
+      callerGitHubUserId,
+      flockId: parsed.flockId,
+      targetUser,
+      targetGitHubUserId,
+      targetDeviceId,
+      targetMachineId,
+    },
+    options
+  );
+}
+
+export async function planDeleteV3Flock(
+  { callerGitHubUser, callerGitHubUserId, flockId, expectedFlockUuid },
+  { storePath = V3_FLOCKS_PATH } = {}
+) {
+  const parsed = parseFlockAddress(flockId, callerGitHubUser);
+  const cleanCaller = String(callerGitHubUser || "").trim().toLowerCase();
+  const store = loadV3FlockStore(storePath);
+  if (store.deletedFlocks?.[parsed.flockId]) {
+    return {
+      ok: true,
+      flockId: parsed.flockId,
+      flockUuid: store.deletedFlocks[parsed.flockId].flockUuid,
+      deletable: false,
+      alreadyDeleted: true,
+      namePolicy: "reserve_permanently",
+      reason: "Flock is already deleted and its name is permanently reserved",
+    };
+  }
+  const f = store.flocks[parsed.flockId];
+  if (!f) {
+    const err = new Error(`Flock "${parsed.flockId}" not found`);
+    err.code = "FLOCK_NOT_FOUND";
+    err.statusCode = 404;
+    throw err;
+  }
+  if (parsed.isOwnerRoot || parsed.isBuiltInScope || f.flockType === "owner_root" || f.flockType === "owner_scope") {
+    const err = new Error(`Built-in owner flock "${f.flockId}" cannot be deleted`);
+    err.code = "BUILTIN_FLOCK_PROTECTED";
+    err.statusCode = 403;
+    throw err;
+  }
+  const isOwner =
+    f.ownerGitHubUser === cleanCaller ||
+    cleanCaller === PLATFORM_MAINTAINER_USER ||
+    (f.ownerGitHubUserId && callerGitHubUserId && Number(f.ownerGitHubUserId) === Number(callerGitHubUserId));
+  if (!isOwner) {
+    const err = new Error(`User "@${cleanCaller}" is not authorized to delete flock "${f.flockId}"`);
+    err.code = "FLOCK_DELETE_FORBIDDEN";
+    err.statusCode = 403;
+    throw err;
+  }
+  if (!expectedFlockUuid || String(f.flockUuid) !== String(expectedFlockUuid).trim()) {
+    const err = new Error(`Flock UUID mismatch for "${f.flockId}"`);
+    err.code = "FLOCK_UUID_MISMATCH";
+    err.statusCode = 409;
+    throw err;
+  }
+  const activeMembers = Object.values(f.members || {});
+  const maxOutstandingAccessUntil = new Date(Date.now() + 3600 * 1000).toISOString();
+  return {
+    ok: true,
+    flockId: f.flockId,
+    flockUuid: f.flockUuid,
+    deletable: true,
+    namePolicy: "reserve_permanently",
+    rosterEpoch: Number(f.rosterEpoch) || 1,
+    memberCount: activeMembers.length,
+    activeMembers: activeMembers.map((m) => ({
+      machineId: m.machineId,
+      githubUser: m.githubUser,
+      peerId: m.peerId,
+      scope: m.scope,
+      trustTier: m.trustTier,
+    })),
+    voucherCount: Object.keys(f.vouchers || {}).length,
+    sharedResourcesRetained: [],
+    expectedOutcome: activeMembers.length > 0 ? "pending_revocation" : "completed",
+    maxOutstandingAccessUntil,
+    confirmationToken: buildDeleteConfirmationToken(f),
+  };
+}
+
+export async function deleteV3Flock(
+  { callerGitHubUser, callerGitHubUserId, flockId, expectedFlockUuid, confirmationToken },
+  { storePath = V3_FLOCKS_PATH, connectionString = process.env.SIGNALR_CONNECTION_STRING || "" } = {}
+) {
+  const parsed = parseFlockAddress(flockId, callerGitHubUser);
+  const cleanCaller = String(callerGitHubUser || "").trim().toLowerCase();
+  return await withFlockStoreLock(async () => {
+    const store = loadV3FlockStore(storePath);
+    if (store.deletedFlocks?.[parsed.flockId]) {
+      const existing = store.deletedFlocks[parsed.flockId];
+      if (expectedFlockUuid && String(existing.flockUuid) !== String(expectedFlockUuid).trim()) {
+        const err = new Error(`Flock UUID mismatch for deleted flock "${parsed.flockId}"`);
+        err.code = "FLOCK_UUID_MISMATCH";
+        err.statusCode = 409;
+        throw err;
+      }
+      return {
+        ok: true,
+        status: existing.status || "completed",
+        alreadyDeleted: true,
+        namePolicy: "reserve_permanently",
+        ...existing,
+      };
+    }
+    const f = store.flocks[parsed.flockId];
+    if (!f) {
+      const err = new Error(`Flock "${parsed.flockId}" not found`);
+      err.code = "FLOCK_NOT_FOUND";
+      err.statusCode = 404;
+      throw err;
+    }
+    if (parsed.isOwnerRoot || parsed.isBuiltInScope || f.flockType === "owner_root" || f.flockType === "owner_scope") {
+      const err = new Error(`Built-in owner flock "${f.flockId}" cannot be deleted`);
+      err.code = "BUILTIN_FLOCK_PROTECTED";
+      err.statusCode = 403;
+      throw err;
+    }
+    const isOwner =
+      f.ownerGitHubUser === cleanCaller ||
+      cleanCaller === PLATFORM_MAINTAINER_USER ||
+      (f.ownerGitHubUserId && callerGitHubUserId && Number(f.ownerGitHubUserId) === Number(callerGitHubUserId));
+    if (!isOwner) {
+      const err = new Error(`User "@${cleanCaller}" is not authorized to delete flock "${f.flockId}"`);
+      err.code = "FLOCK_DELETE_FORBIDDEN";
+      err.statusCode = 403;
+      throw err;
+    }
+    if (!expectedFlockUuid || String(f.flockUuid) !== String(expectedFlockUuid).trim()) {
+      const err = new Error(`Flock UUID mismatch for "${f.flockId}"`);
+      err.code = "FLOCK_UUID_MISMATCH";
+      err.statusCode = 409;
+      throw err;
+    }
+    const expectedToken = buildDeleteConfirmationToken(f);
+    if (!confirmationToken || String(confirmationToken).trim() !== expectedToken) {
+      const err = new Error("Missing or stale delete confirmationToken; re-run plan_delete_flock");
+      err.code = "DELETE_CONFIRMATION_MISMATCH";
+      err.statusCode = 409;
+      throw err;
+    }
+
+    const now = Date.now();
+    const deletedAt = new Date(now).toISOString();
+    const deletedAtEpoch = (Number(f.rosterEpoch) || 1) + 1;
+    const formerMembers = Object.values(f.members || {});
+    const evictedPeers = [];
+    const unverifiedPeers = [];
+
+    for (const m of formerMembers) {
+      let evicted = false;
+      if (connectionString && f.hubName && m.machineId) {
+        try {
+          await closeSignalRHubUserConnections(connectionString, f.hubName, m.machineId);
+          evicted = true;
+        } catch {}
+      }
+      if (evicted) evictedPeers.push({ peerId: m.peerId, machineId: m.machineId });
+      else unverifiedPeers.push({ peerId: m.peerId, machineId: m.machineId });
+    }
+
+    // Invalidate any refresh nonces bound to this flockUuid
+    for (const [nonceKey, nonceVal] of Object.entries(store.nonces || {})) {
+      if (nonceVal?.flockUuid === f.flockUuid) delete store.nonces[nonceKey];
+    }
+
+    const maxOutstandingAccessUntil = new Date(now + 3600 * 1000).toISOString();
+    const status = unverifiedPeers.length > 0 ? "pending_revocation" : "completed";
+    const tombstone = {
+      flockId: f.flockId,
+      flockUuid: f.flockUuid,
+      hubName: f.hubName,
+      ownerGitHubUser: f.ownerGitHubUser,
+      deletedBy: cleanCaller,
+      deletedAt,
+      deletedAtMs: now,
+      deletedAtEpoch,
+      status,
+      nameReservedPermanently: true,
+      evictedPeers,
+      unverifiedPeers,
+      retainedSharedResources: [],
+      maxOutstandingAccessUntil,
+    };
+
+    store.deletedFlocks ||= {};
+    store.deletedFlocks[f.flockId] = tombstone;
+    delete store.flocks[f.flockId];
+    saveV3FlockStore(store, storePath);
+
+    return {
+      ok: status === "completed",
+      ...tombstone,
+    };
+  });
+}
+
 export async function kickV3FlockMember(
   {
     callerGitHubUser,
@@ -2391,14 +2652,7 @@ export async function listV3UserFlocks(
         membershipExpiresAtMs: m.membershipExpiresAtMs || null,
       })),
     };
-    if (
-      isOwner ||
-      f.ownerGitHubUser === cleanUser ||
-      (numUserId && f.ownerGitHubUserId && Number(f.ownerGitHubUserId) === numUserId)
-    ) {
-      ownedFlocks.push(summary);
-    }
-    if (
+    const deviceEnrolled =
       !isPrincipalRevokedInFlock(f, {
         githubUser: cleanUser,
         githubUserId: numUserId,
@@ -2410,11 +2664,33 @@ export async function listV3UserFlocks(
           (m.githubUser === cleanUser ||
             (githubUserId && m.githubUserId && Number(m.githubUserId) === Number(githubUserId))) &&
           (!cleanDevice || m.deviceId === cleanDevice)
-      )
+      );
+    summary.deviceEnrolled = deviceEnrolled;
+    summary.lifecycleState = "active";
+    if (
+      isOwner ||
+      f.ownerGitHubUser === cleanUser ||
+      (numUserId && f.ownerGitHubUserId && Number(f.ownerGitHubUserId) === numUserId)
     ) {
+      ownedFlocks.push(summary);
+    }
+    if (deviceEnrolled) {
       joinedFlocks.push(summary);
     }
   }
+
+  const deletedFlocks = Object.values(store.deletedFlocks || {})
+    .filter((d) => isOwner || d.ownerGitHubUser === cleanUser)
+    .map((d) => ({
+      flockId: d.flockId,
+      flockUuid: d.flockUuid,
+      lifecycleState: "deleted",
+      status: d.status,
+      deletedAt: d.deletedAt,
+      deletedAtEpoch: d.deletedAtEpoch,
+      nameReservedPermanently: true,
+      maxOutstandingAccessUntil: d.maxOutstandingAccessUntil || null,
+    }));
 
   return {
     ok: true,
@@ -2425,6 +2701,7 @@ export async function listV3UserFlocks(
     peerId: numUserId && cleanDevice ? `${numUserId}:${cleanDevice}` : null,
     ownedFlocks,
     joinedFlocks,
+    deletedFlocks,
     completeMembershipSnapshot: false,
     authoritativeSnapshot: false,
   };
@@ -2603,6 +2880,9 @@ export function createBootstrapServer({
         "tickets/issue": ["flock", "ticket", "supportPublicKey"],
         "tickets/revoke": ["flock", "ticketId"],
         reports: ["ticket", "supportPublicKey", "report", "signature"],
+        "attempts/newcomer-read": ["attemptId", "supportPublicKey", "timestamp", "signature"],
+        "attempts/newcomer-followup": ["attemptId", "supportPublicKey", "text", "messageId", "timestamp", "signature"],
+        "attempts/newcomer-close": ["attemptId", "supportPublicKey", "timestamp", "signature"],
         attempts: ["flock", "cursor", "limit", "includeClosed"],
         "attempts/read": ["flock", "attemptId"],
         "attempts/reply": ["flock", "attemptId", "text"],
@@ -2613,6 +2893,21 @@ export function createBootstrapServer({
       if (route === "reports") {
         supportMailbox.consumeRequest({ ip: req.socket.remoteAddress, ticketId: body.ticket?.body?.ticketId || "missing" });
         sendJson(res, 200, supportMailbox.submit(body));
+        return;
+      }
+      if (route === "attempts/newcomer-read") {
+        supportMailbox.consumeRequest({ ip: req.socket.remoteAddress, ticketId: body.attemptId || "missing" });
+        sendJson(res, 200, supportMailbox.readAsNewcomer(body));
+        return;
+      }
+      if (route === "attempts/newcomer-followup") {
+        supportMailbox.consumeRequest({ ip: req.socket.remoteAddress, ticketId: body.attemptId || "missing" });
+        sendJson(res, 200, supportMailbox.followupAsNewcomer(body));
+        return;
+      }
+      if (route === "attempts/newcomer-close") {
+        supportMailbox.consumeRequest({ ip: req.socket.remoteAddress, ticketId: body.attemptId || "missing" });
+        sendJson(res, 200, supportMailbox.closeAsNewcomer(body));
         return;
       }
       const auth = verifyTokenLocalDeviceHttpAuth(req, url, rawBody, { storePath: v3StorePath });
@@ -2664,7 +2959,7 @@ export function createBootstrapServer({
     sendJson(res, 200, {
       ok: true,
       service: "copilot-flock-bootstrap",
-      version: "3.6.1",
+      version: "4.0.0",
       allowedRepo: ALLOWED_REPO,
       hub: DEFAULT_HUB,
       serviceBusNamespace: SERVICEBUS_NAMESPACE,
@@ -2702,7 +2997,7 @@ export function createBootstrapServer({
     if (subPath === "/capabilities" && req.method === "GET") {
       sendJson(res, 200, {
         ok: true,
-        version: "3.6.1",
+        version: "4.0.0",
         correlationId,
         capabilities: {
           rosterSync: true,
@@ -2712,6 +3007,10 @@ export function createBootstrapServer({
           voucherReissue: true,
           enrollmentReadiness: true,
           offlineQueueDeviceAuth: true,
+          deleteFlock: true,
+          guardedKick: true,
+          supportTwoWay: true,
+          operationalResponder: true,
         },
       });
       return;
@@ -3087,6 +3386,45 @@ export function createBootstrapServer({
           { storePath }
         );
         sendJson(res, 200, out);
+        return;
+      }
+
+      if (subPath === "/flocks/kick-guarded" && req.method === "POST") {
+        const out = await kickV3FlockMemberGuarded(
+          {
+            ...bodyData,
+            callerGitHubUser,
+            callerGitHubUserId,
+          },
+          { storePath }
+        );
+        sendJson(res, 200, out);
+        return;
+      }
+
+      if (subPath === "/flocks/delete/plan" && req.method === "POST") {
+        const out = await planDeleteV3Flock(
+          {
+            ...bodyData,
+            callerGitHubUser,
+            callerGitHubUserId,
+          },
+          { storePath }
+        );
+        sendJson(res, 200, out);
+        return;
+      }
+
+      if (subPath === "/flocks/delete" && req.method === "POST") {
+        const out = await deleteV3Flock(
+          {
+            ...bodyData,
+            callerGitHubUser,
+            callerGitHubUserId,
+          },
+          { storePath }
+        );
+        sendJson(res, out.status === "pending_revocation" ? 202 : 200, out);
         return;
       }
 

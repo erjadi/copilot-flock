@@ -13,7 +13,7 @@ import http from "node:http";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { handleTodoRequest } from "./todo-api.mjs";
-import { authoritativeFlocks } from "./flock-roster.mjs";
+import { authoritativeFlocks, separateFlockCatalog } from "./flock-roster.mjs";
 
 import {
   BRIDGE_VERSION,
@@ -31,6 +31,8 @@ import {
   voteReleaseAcrossFlock,
   callBootstrapV3Endpoint,
   listSharedThreadsForMachine,
+  listEffectiveShares,
+  previewShareThread,
   shareThreadWithFlock,
   unshareThreadFromFlock,
   ensureMachineIdentityKeypair,
@@ -1543,6 +1545,108 @@ const server = http.createServer(async (req, res) => {
       sendJson(res, 200, { ok: true, ...out });
     } catch (err) {
       sendJson(res, 500, { ok: false, error: err.message });
+    }
+    return;
+  }
+
+  // 8j. Flock 4.0 Control Panel & Sharing APIs (/api/v4/*)
+  const isLoopbackReq = (() => {
+    const addr = String(req.socket?.remoteAddress || "");
+    return addr === "127.0.0.1" || addr === "::1" || addr === "::ffff:127.0.0.1";
+  })();
+
+  if (url.pathname === "/api/v4/flocks/catalog" && req.method === "GET") {
+    try {
+      const myFlocks = callBootstrapV3Endpoint(cfg, "/my-flocks", { method: "GET" });
+      const catalog = separateFlockCatalog(myFlocks, cfg.githubUser);
+      sendJson(res, 200, { ok: true, ...catalog });
+    } catch (err) {
+      sendJson(res, err.statusCode || 500, { ok: false, error: err.message });
+    }
+    return;
+  }
+
+  if (url.pathname === "/api/v4/sharing/effective" && req.method === "GET") {
+    try {
+      const out = listEffectiveShares(cfg, {
+        flockId: url.searchParams.get("flockId") || null,
+        flockUuid: url.searchParams.get("flockUuid") || null,
+      });
+      sendJson(res, 200, out);
+    } catch (err) {
+      sendJson(res, err.statusCode || 500, { ok: false, code: err.code || "SHARING_ERROR", error: err.message });
+    }
+    return;
+  }
+
+  if (url.pathname === "/api/v4/sharing/preview" && req.method === "POST") {
+    if (!isLoopbackReq) {
+      sendJson(res, 403, { ok: false, code: "REMOTE_MUTATION_UNSUPPORTED", error: "Sharing previews and mutations require a loopback or authenticated owner session." });
+      return;
+    }
+    const body = await readJsonBody(req);
+    try {
+      const out = previewShareThread(cfg, {
+        flockId: body.flockId,
+        flockUuid: body.flockUuid || null,
+        sessionId: body.sessionId,
+        summarySnapshot: body.summarySnapshot || null,
+        capability: body.capability || "snapshot_read_only",
+        expiresAt: body.expiresAt || null,
+      });
+      sendJson(res, 200, out);
+    } catch (err) {
+      sendJson(res, err.statusCode || 500, { ok: false, code: err.code || "SHARING_PREVIEW_ERROR", error: err.message });
+    }
+    return;
+  }
+
+  if (url.pathname === "/api/v4/sharing/apply" && req.method === "POST") {
+    if (!isLoopbackReq) {
+      sendJson(res, 403, { ok: false, code: "REMOTE_MUTATION_UNSUPPORTED", error: "Sharing mutations require a loopback or authenticated owner session." });
+      return;
+    }
+    const body = await readJsonBody(req);
+    try {
+      const out = shareThreadWithFlock(cfg, {
+        flockId: body.flockId,
+        sessionId: body.sessionId,
+        title: body.title || null,
+        summarySnapshot: body.summarySnapshot || null,
+        capability: body.capability || "snapshot_read_only",
+        expiresAt: body.expiresAt || null,
+        backlogDisposition: body.backlogDisposition || "discard",
+        previewDigest: body.previewDigest || null,
+      });
+      sendJson(res, 200, out);
+    } catch (err) {
+      sendJson(res, err.statusCode || 500, { ok: false, code: err.code || "SHARING_APPLY_ERROR", error: err.message });
+    }
+    return;
+  }
+
+  if (url.pathname === "/api/v4/flocks/delete" && req.method === "POST") {
+    if (!isLoopbackReq) {
+      sendJson(res, 403, {
+        ok: false,
+        code: "REMOTE_DELETE_UNSUPPORTED",
+        error: "Whole-flock deletion is disabled on unauthenticated LAN viewers. Use Copilot MCP or a loopback owner session.",
+      });
+      return;
+    }
+    const body = await readJsonBody(req);
+    try {
+      const out = callBootstrapV3Endpoint(cfg, "/flocks/delete", {
+        method: "POST",
+        body: {
+          flockId: body.flockId,
+          expectedFlockUuid: body.expectedFlockUuid,
+          confirmationToken: body.confirmationToken,
+        },
+      });
+      sendJson(res, out?.status === "pending_revocation" ? 202 : 200, out || { ok: false });
+    } catch (err) {
+      sendJson(res, err.statusCode || 500, { ok: false, code: err.code || "DELETE_FLOCK_ERROR", error: err.message });
     }
     return;
   }

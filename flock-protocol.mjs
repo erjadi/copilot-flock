@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
-import { atomicJson, assertNoLinks } from "./flock-lifecycle.mjs";
+import { atomicJson, assertNoLinks, inspectProcess } from "./flock-lifecycle.mjs";
 
 const DAY = 86400000;
 const MAX_BYTES = 128 * 1024;
@@ -187,12 +187,17 @@ function messageKey(groupKey, header) {
 }
 function authorize(header, cert, state, now) {
   const member = validateCert(cert, state.ownerPublicKey, now);
+  const deliveryMode = header.deliveryMode || "realtime";
+  if (deliveryMode !== "realtime" && deliveryMode !== "durable_offline") {
+    throw new Error("Unsupported envelope delivery mode");
+  }
+  const maxLifetimeMs = deliveryMode === "durable_offline" ? DAY : 300000;
   if (member.flockId !== state.flockId || header.flockId !== state.flockId ||
       header.peerId !== member.peerId || header.scope !== member.scope ||
       header.epoch !== state.epoch || header.epoch < state.minAcceptedEpoch ||
       header.keyId !== state.keyId || header.sentAt > now + 30000 ||
       header.expiresAt <= now || header.expiresAt > member.expiresAt ||
-      header.expiresAt - header.sentAt > 300000 || header.sentAt > header.expiresAt ||
+      header.expiresAt - header.sentAt > maxLifetimeMs || header.sentAt > header.expiresAt ||
       !Number.isSafeInteger(header.sentAt) || !Number.isSafeInteger(header.expiresAt) ||
       (member.role === "owner" && member.peerId !== state.rotationOwnerPeerId) ||
       typeof header.messageId !== "string" || header.messageId.length > 128 ||
@@ -207,16 +212,25 @@ export function authorizeAction(member, action, payload) {
   if (member.role === "owner") return;
   if (action === "list_roster" && member.role === "collaborator") return;
   if (["ping", "list_shared_threads", "list_sessions", "get_operation", "cancel_operation",
-    "rpc_response", "leave", "renew", "roster_sync"].includes(action)) return;
+    "rpc_response", "leave", "renew", "roster_sync", "operational_smoke_test"].includes(action)) return;
+  const targetSession = String(payload?.params?.targetSession || payload?.params?.session || "");
+  if (action === "send_message" && targetSession.startsWith("op-responder:") &&
+      !payload?.params?.delegate && !payload?.params?.newSession) return;
   if ((action === "send_message" || action === "get_transcript") &&
-      member.sessionIds.includes(payload?.params?.targetSession || payload?.params?.session) &&
+      member.sessionIds.includes(targetSession) &&
       !payload.params.delegate && !payload.params.newSession) return;
   throw new Error("Member role/session scope forbids this action");
 }
-export function encryptEnvelope({ state, identity, cert, action, payload, targetPeerId, now = Date.now(), messageId = crypto.randomUUID() }) {
+export function encryptEnvelope({ state, identity, cert, action, payload, targetPeerId, now = Date.now(), messageId = crypto.randomUUID(), deliveryMode = "realtime", ttlMs = null }) {
+  const effectiveMode = deliveryMode === "durable_offline" ? "durable_offline" : "realtime";
+  const maxLifetimeMs = effectiveMode === "durable_offline" ? DAY : 300000;
+  const requestedTtl = Number.isFinite(Number(ttlMs)) && Number(ttlMs) > 0
+    ? Math.min(Number(ttlMs), maxLifetimeMs)
+    : maxLifetimeMs;
   const header = { v: 34, flockId: state.flockId, peerId: ownerFingerprint(identity.ed25519.publicKey),
     scope: cert.body.scope, epoch: state.epoch, keyId: state.keyId, salt: encode(crypto.randomBytes(32)),
-    messageId, sentAt: now, expiresAt: Math.min(now + 300000, cert.body.expiresAt),
+    messageId, sentAt: now, expiresAt: Math.min(now + requestedTtl, cert.body.expiresAt),
+    ...(effectiveMode === "durable_offline" ? { deliveryMode: "durable_offline" } : {}),
     targetPeerId, action };
   authorize(header, cert, state, now);
   authorizeAction(cert.body, action, payload);
@@ -282,7 +296,25 @@ export class DurableReceiver {
   async dispatch(envelope, handler, authorizeCompletion = null) {
     assertNoLinks(this.filename);
     const lock = `${this.filename}.lock`;
-    const fd = fs.openSync(lock, "wx", 0o600);
+    let fd;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        fd = fs.openSync(lock, "wx", 0o600);
+        fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, at: this.clock() }));
+        break;
+      } catch (err) {
+        if (err.code !== "EEXIST" || attempt > 0) throw err;
+        try {
+          const holder = JSON.parse(fs.readFileSync(lock, "utf8"));
+          const live = holder?.pid ? inspectProcess(holder.pid) : null;
+          if (live) throw err;
+          fs.unlinkSync(lock);
+        } catch (staleErr) {
+          if (staleErr === err) throw err;
+          try { fs.unlinkSync(lock); } catch {}
+        }
+      }
+    }
     try {
       const { member, payload } = decryptEnvelope(envelope, this.loadState(), this.clock());
       const key = `${envelope.header.flockId}:${envelope.header.peerId}:${envelope.header.messageId}`;

@@ -807,7 +807,7 @@ test("status projections are compact by default and expose explicit pagination/f
 });
 
 test("schema 36 capabilities advertise no scope downgrade and viewer has no private-scope fallback", () => {
-    assert.equal(FLOCK_PROTOCOL_VERSION, 36);
+    assert.equal(FLOCK_PROTOCOL_VERSION, 40);
     assert.equal(FLOCK_CAPABILITIES.operationQueryCancel, true);
     assert.deepEqual(FLOCK_CAPABILITIES.canonicalScopes, ["personal", "work"]);
     const viewerServer = fs.readFileSync(path.resolve("viewer", "viewer-server.mjs"), "utf8");

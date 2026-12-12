@@ -27,6 +27,8 @@ export function authoritativeFlocks(raw, githubUser) {
       rosterEpoch: Number(f.rosterEpoch) || 1,
       kind,
       trustTier,
+      deviceEnrolled: typeof f.deviceEnrolled === "boolean" ? f.deviceEnrolled : undefined,
+      lifecycleState: f.lifecycleState || "active",
       sessionVisibility: trustTier === "owner" ? "all" : "explicit_opt_in_only",
       members: f.members.map((m) => ({
         machineId: m.machineId,
@@ -36,4 +38,25 @@ export function authoritativeFlocks(raw, githubUser) {
     });
   }
   return [...byId.values()];
+}
+
+export function separateFlockCatalog(raw, githubUser) {
+  const all = authoritativeFlocks(raw, githubUser);
+  const joinedIds = new Set((raw.joinedFlocks || []).map((f) => String(f?.flockId || "").toLowerCase()));
+  const activeLocalMemberships = [];
+  const ownedCatalogOnly = [];
+  for (const flock of all) {
+    const isJoined = flock.deviceEnrolled === true || joinedIds.has(flock.flockId.toLowerCase());
+    if (isJoined) activeLocalMemberships.push({ ...flock, enrolledHere: true });
+    else ownedCatalogOnly.push({ ...flock, enrolledHere: false });
+  }
+  const retainedAndRemoved = Array.isArray(raw.deletedFlocks) ? raw.deletedFlocks : [];
+  return {
+    activeLocalMemberships,
+    ownedCatalogOnly,
+    retainedAndRemoved,
+    activeCount: activeLocalMemberships.length,
+    ownedOnlyCount: ownedCatalogOnly.length,
+    retainedCount: retainedAndRemoved.length,
+  };
 }

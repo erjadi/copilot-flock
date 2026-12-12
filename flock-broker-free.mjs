@@ -1121,7 +1121,18 @@ export class BrokerFreeRuntime {
         }
         this.assertActive(current);
         if (client.ws?.closed) client = await open();
-        await this.transport(current).drain(current.transport, (message) => enqueue(current.flockId, message));
+        await this.transport(current).drain(current.transport, async (message) => {
+          try {
+            return await enqueue(current.flockId, message);
+          } catch (drainErr) {
+            const msg = String(drainErr?.message || "");
+            if (/Envelope scope, epoch, recipient or lifetime rejected|Invalid envelope version or size|Unknown broker-free wire message|Member role\/session scope forbids|Unsupported envelope delivery mode|Signature verification failed/i.test(msg)) {
+              this.log(`Broker-free settled permanent queue rejection without blocking: ${redactDiagnosticText(msg)}`);
+              return true;
+            }
+            throw drainErr;
+          }
+        });
         } finally { polling = false; }
       };
       await poll();

@@ -124,14 +124,56 @@ export function runCredentialHelperSync(file, args, {
   return response.stdout;
 }
 
-const TERMINAL_STATES = new Set(["completed", "failed", "cancelled"]);
+const TERMINAL_STATES = new Set([
+  "completed",
+  "failed",
+  "cancelled",
+  "rejected_policy",
+  "expired",
+  "quarantined_uncertain",
+]);
 const TRANSITIONS = Object.freeze({
-  accepted: new Set(["delivered", "failed", "cancelled"]),
-  delivered: new Set(["running", "failed", "cancelled"]),
-  running: new Set(["completed", "failed", "cancelled"]),
+  accepted: new Set([
+    "delivered",
+    "queued_in_runtime",
+    "running",
+    "completed",
+    "failed",
+    "cancelled",
+    "rejected_policy",
+    "expired",
+    "quarantined_uncertain",
+  ]),
+  delivered: new Set([
+    "queued_in_runtime",
+    "running",
+    "completed",
+    "failed",
+    "cancelled",
+    "rejected_policy",
+    "expired",
+    "quarantined_uncertain",
+  ]),
+  queued_in_runtime: new Set([
+    "running",
+    "completed",
+    "failed",
+    "cancelled",
+    "expired",
+    "quarantined_uncertain",
+  ]),
+  running: new Set([
+    "completed",
+    "failed",
+    "cancelled",
+    "quarantined_uncertain",
+  ]),
   completed: new Set(),
   failed: new Set(),
   cancelled: new Set(),
+  rejected_policy: new Set(),
+  expired: new Set(),
+  quarantined_uncertain: new Set(),
 });
 
 function clone(value) {
@@ -288,6 +330,11 @@ export class PersistentOperationStore {
       targetMachine,
       targetSession,
       state: "accepted",
+      transportState: metadata?.transportState || "realtime_sent",
+      replyState: metadata?.replyState || "none",
+      inReplyToOperationId: metadata?.inReplyToOperationId || null,
+      queueBackend: metadata?.queueBackend || null,
+      priorRealtimeAttemptUncertain: Boolean(metadata?.priorRealtimeAttemptUncertain),
       waitState: null,
       cancellationRequested: false,
       cancelOnTimeout: Boolean(cancelOnTimeout),
@@ -325,6 +372,14 @@ export class PersistentOperationStore {
     if (detail.error !== undefined) operation.error = redactOperationContent(detail.error, 4096);
     if (detail.deliveryStage !== undefined) operation.deliveryStage = detail.deliveryStage;
     if (detail.runtime !== undefined) operation.runtime = clone(detail.runtime);
+    if (detail.transportState !== undefined) operation.transportState = detail.transportState;
+    if (detail.replyState !== undefined) operation.replyState = detail.replyState;
+    if (detail.inReplyToOperationId !== undefined) operation.inReplyToOperationId = detail.inReplyToOperationId;
+    if (detail.queueBackend !== undefined) operation.queueBackend = detail.queueBackend;
+    if (detail.priorRealtimeAttemptUncertain !== undefined) {
+      operation.priorRealtimeAttemptUncertain = Boolean(detail.priorRealtimeAttemptUncertain);
+    }
+    if (detail.failureClass !== undefined) operation.failureClass = detail.failureClass;
     operation.history = [
       ...(operation.history || []),
       {
@@ -354,7 +409,13 @@ export class PersistentOperationStore {
 
   reconcile(operationId, { inspectProcessFn = inspectProcess } = {}) {
     const operation = this.get(operationId);
-    if (!operation || operation.state !== "running") return operation;
+    if (!operation || (operation.state !== "running" && operation.state !== "queued_in_runtime")) {
+      return operation;
+    }
+    const isDesktopWs =
+      operation.runtime?.kind === "desktop_ws" ||
+      operation.deliveryStage === "queued_behind_active_turn" ||
+      operation.deliveryStage === "admitted_to_events_jsonl";
     if (operation.processIdentity?.pid && operation.processIdentity.start != null) {
       const live = inspectProcessFn(operation.processIdentity.pid);
       if (live && live.start === operation.processIdentity.start) return operation;
@@ -371,16 +432,46 @@ export class PersistentOperationStore {
           return [];
         }
       });
-      const assistant = [...events].reverse().find((event) => event?.type === "assistant.message");
-      if (assistant) {
-        const content = assistant.data?.content ?? assistant.content ?? "";
+      const completion = [...events].reverse().find(
+        (event) => event?.type === "assistant.message" || event?.type === "session.task_complete"
+      );
+      if (completion) {
+        const content =
+          completion.data?.content ??
+          completion.content ??
+          completion.data?.summary ??
+          completion.summary ??
+          "";
         return this.transition(operationId, "completed", {
           deliveryStage: "assistant_completed_after_reconciliation",
+          replyState: operation.replyState === "async_delivered" ? "async_delivered" : "inline_returned",
           result: { completed: true, content: boundedText(content, 16384) },
         });
       }
+      if (isDesktopWs && operation.state === "queued_in_runtime") {
+        const userEvent = events.find((event) => event?.type === "user.message");
+        if (userEvent) {
+          return this.transition(operationId, "running", {
+            deliveryStage: "admitted_to_events_jsonl",
+            runtime: {
+              ...operation.runtime,
+              kind: "desktop_ws",
+              ...(userEvent.data?.turnId ? { turnId: userEvent.data.turnId } : {}),
+            },
+          });
+        }
+      }
+    }
+    if (isDesktopWs && !operation.processIdentity?.pid) {
+      if (operation.cancellationRequested) {
+        return this.transition(operationId, "cancelled", {
+          error: "Cancelled desktop operation",
+        });
+      }
+      return operation;
     }
     return this.transition(operationId, operation.cancellationRequested ? "cancelled" : "failed", {
+      failureClass: operation.cancellationRequested ? "cancelled" : "runtime_exited",
       error: operation.cancellationRequested
         ? "Cancelled operation process exited"
         : "Tracked runtime process exited without a persisted assistant completion",
