@@ -14976,11 +14976,22 @@ export function resolvePersistentOsTempDir() {
           process.env.TEMP,
           process.env.TMP,
           process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, "Temp") : null,
+          path.join(os.homedir(), "AppData", "Local", "Temp"),
           os.tmpdir(),
+          process.env.SystemRoot ? path.join(process.env.SystemRoot, "Temp") : "C:\\Windows\\Temp",
         ]
       : [process.env.TMPDIR, "/tmp", os.tmpdir()];
   for (const cand of candidates) {
     if (isSafeTemp(cand)) return path.resolve(cand);
+  }
+  if (process.platform === "win32" && process.env.LOCALAPPDATA) {
+    const localTemp = path.resolve(path.join(process.env.LOCALAPPDATA, "Temp"));
+    if (!localTemp.toLowerCase().startsWith(copilotRoot)) {
+      try {
+        fs.mkdirSync(localTemp, { recursive: true });
+        if (isSafeTemp(localTemp)) return localTemp;
+      } catch {}
+    }
   }
   return null;
 }
