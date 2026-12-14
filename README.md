@@ -4,7 +4,7 @@ Licensed under [Apache-2.0](./LICENSE). Copyright 2026 Eric Jadi.
 Viewer preview data, hostnames, network addresses and governance examples are
 synthetic, not captured conversations or real signed release evidence.
 
-**4.0.0 release:** Adds explicit multi-flock routing (`RouteContext`,
+**4.0.0 unreleased candidate:** Implements explicit multi-flock routing (`RouteContext`,
 pre-flight scope protection, separated active/owned-only/retained catalogs), a
 **Sharing Control Panel** with pre-share previews and **bulk unshare**, an
 automatic membership-scoped **tool-free Operational Responder** with a real
@@ -13,9 +13,18 @@ GUID-bound **whole-flock deletion** with permanent name reservation, a
 **two-way isolated temporary trusted support channel**, 3-axis delivery truth
 and Desktop WebSocket reconciliation fixes, **restart-free credential
 refresh** (including `INVALID_REFRESH_NONCE` recovery), persistent OS temp
-hygiene, and **100% backwards compatibility with `3.6.1`** (`protocolVersion:
+hygiene, and **compatibility support for `3.6.1`** (`protocolVersion:
 40`, `MIN_COMPATIBLE_PROTOCOL_VERSION: 36`). See
-[4.0.0 release notes](./docs/RELEASE_NOTES_4_0.md).
+[4.0.0 candidate notes and outstanding release gates](./docs/RELEASE_NOTES_4_0.md).
+
+**Published release status (checked 2026-12-14):** The latest published release
+and tag are [v3.6.1](https://github.com/erjadi/copilot-flock/releases/tag/v3.6.1)
+at `cfe200c8e95d1e81c362570a5a7fdca2110fefbf`; no v4 tag/release is published.
+Source/package version `4.0.0` is not installation or rollout approval.
+Confirm the immutable published tag and qualification evidence for its exact
+commit before installing or upgrading. Public exact-candidate v4 qualification
+receipts have not been established here; that does not imply private validation
+never occurred or that v4 is runtime-broken.
 
 **3.6.1 baseline:** Adds noninteractive,
 process-contained credential lookup, a persistent explicit-stop/autostart guard,
