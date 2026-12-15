@@ -77,7 +77,7 @@ function extract361Closure(destDir) {
   for (const name of RUNTIME_FILES.filter((f) => f !== "runtime-manifest.json")) {
     let content = fs.readFileSync(path.join(REPO_ROOT, name), "utf8");
     if (name === "flock.mjs" || name === "bridge.mjs") {
-      content = content.replace('export const BRIDGE_VERSION = "4.0.0";', 'export const BRIDGE_VERSION = "3.6.1";');
+      content = content.replace(`export const BRIDGE_VERSION = "${BRIDGE_VERSION}";`, 'export const BRIDGE_VERSION = "3.6.1";');
     }
     fs.writeFileSync(path.join(destDir, name), content, "utf8");
   }
@@ -162,7 +162,7 @@ test("Experiment 1 & 2: Real 3.6.1 -> 4.0.0 staged upgrade succeeds with zero er
     }
   );
   assert.ok(updateRes && updateRes.status);
-  assert.equal(loadRuntimeManifest(targetDir).version, "4.0.0");
+  assert.equal(loadRuntimeManifest(targetDir).version, "4.0.1");
   assert.deepEqual(fs.readFileSync(path.join(targetDir, "flock.mjs")), fs.readFileSync(path.join(targetDir, "bridge.mjs")));
 
   // Verify 100% state preservation
@@ -201,7 +201,7 @@ test("Experiment 3: Offline 4.0.0 -> 3.6.1 rollback via downgradeRuntime36 prese
 
   // Install 4.0.0 first
   stageAndActivateRuntime({ sourceDir: REPO_ROOT, targetDir, verifyImports: true, updateId: "seed-400" });
-  assert.equal(loadRuntimeManifest(targetDir).version, "4.0.0");
+  assert.equal(loadRuntimeManifest(targetDir).version, "4.0.1");
 
   // Seed token-local vault + monotonic registry
   const vaultJson = JSON.stringify({ type: "copilot-flock-token-local-credentials-v1", credentials: { erjadi: { flockId: "erjadi" } } });
@@ -238,7 +238,7 @@ test("Experiment 3: Offline 4.0.0 -> 3.6.1 rollback via downgradeRuntime36 prese
 
 test("Experiment 4: 100% 3.6.1 <-> 4.0.0 backwards compatibility across broker, fleet diagnostics, and broker-free wire", async (t) => {
   const sandbox = mkTemp(t);
-  assert.equal(BRIDGE_VERSION, "4.0.0");
+  assert.equal(BRIDGE_VERSION, "4.0.1");
   assert.equal(FLOCK_PROTOCOL_VERSION, 40);
   assert.equal(MIN_COMPATIBLE_PROTOCOL_VERSION, 36);
 

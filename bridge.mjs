@@ -204,7 +204,7 @@ function copyRuntimeModules(sourceDirectory, destinationDirectory, installedEntr
   }
 }
 
-export const BRIDGE_VERSION = "4.0.0";
+export const BRIDGE_VERSION = "4.0.1";
 export const FLOCK_PROTOCOL_VERSION = 40;
 export const MIN_COMPATIBLE_PROTOCOL_VERSION = 36;
 export const FLOCK_CAPABILITIES = Object.freeze({
@@ -2766,7 +2766,7 @@ export function probeThermalTelemetry(options = {}) {
 export function sanitizeSpecsForFlockPolicy(specs, flockPolicy = null, senderIdentity = null) {
   if (!specs || typeof specs !== "object") return specs;
   const isCrossUser = Boolean(senderIdentity?.isCrossUser);
-  const isRestrictedFlock = Boolean(flockPolicy && flockPolicy.trustTier !== "owner");
+  const isRestrictedFlock = Boolean(flockPolicy && isExplicitOptInFlockPolicy(flockPolicy));
   const shareMode = flockPolicy?.shareSpecs || (isRestrictedFlock || isCrossUser ? "summary" : "full");
 
   if (!isCrossUser && !isRestrictedFlock && shareMode === "full") {
@@ -5876,7 +5876,10 @@ export function resolveDefaultLegacyProtectedFlockSelector(
   if (cfg?.flockId) return cfg.flockId;
   if (cfg?.boundFlockId) return cfg.boundFlockId;
 
-  const rawStored = readRawStoredFlocksConfig(cfg);
+  const rawStored = readRawStoredFlocksConfig(
+    cfg,
+    cfg?.flocksConfigPath || getFlocksConfigPath()
+  );
   const fromSid = params?.fromSessionId ? String(params.fromSessionId).trim() : "";
   if (fromSid && rawStored?.threadBindings?.[fromSid]) {
     return rawStored.threadBindings[fromSid];
@@ -5908,6 +5911,87 @@ export function resolveDefaultLegacyProtectedFlockSelector(
   const activeFlockIds = Object.keys(rawStored?.flocks || {});
   if (activeFlockIds.length === 1) return activeFlockIds[0];
   return undefined;
+}
+
+export function resolveSelfTestSendTarget(cfg) {
+  if (cfg?.protocol === "broker-free-v34") {
+    const store = brokerFreeRuntime(cfg).read();
+    const activeRecords = Object.values(store?.flocks || {})
+      .filter((r) => r && !r.departed && r.flockId)
+      .sort((a, b) => String(a.flockId).localeCompare(String(b.flockId)));
+    const explicitId = cfg.flockId || cfg.boundFlockId || null;
+    const selected =
+      (explicitId &&
+        activeRecords.find(
+          (r) => String(r.flockId).toLowerCase() === String(explicitId).toLowerCase()
+        )) ||
+      activeRecords.find(
+        (r) => (r.cert?.body?.role || r.memberCert?.body?.role) === "owner"
+      ) ||
+      activeRecords[0] ||
+      null;
+    if (selected) {
+      const role = selected.cert?.body?.role || selected.memberCert?.body?.role || "collaborator";
+      if (role !== "owner") {
+        return {
+          flockId: selected.flockId,
+          targetSession: `op-responder:${selected.flockId}`,
+        };
+      }
+      return {
+        flockId: explicitId || (activeRecords.length > 1 ? selected.flockId : undefined),
+        targetSession: "latest",
+      };
+    }
+    return { flockId: explicitId || undefined, targetSession: "latest" };
+  }
+
+  const rawStored = readRawStoredFlocksConfig(
+    cfg,
+    cfg?.flocksConfigPath || getFlocksConfigPath()
+  );
+  const now = Date.now();
+  const isActivePolicy = (p) =>
+    Boolean(
+      p?.flockId &&
+      p.revoked !== true &&
+      !(p.membershipExpiresAtMs && Number(p.membershipExpiresAtMs) <= now) &&
+      !(p.expiresAtMs && Number(p.expiresAtMs) <= now)
+    );
+
+  const defaultSelector = resolveDefaultLegacyProtectedFlockSelector(cfg, {
+    toMachine: cfg?.machineId || "*",
+    action: "send_message",
+    params: { fromSessionId: "self-test" },
+  });
+  let policy = null;
+  let chosenFlockId = defaultSelector || undefined;
+  if (defaultSelector) {
+    try {
+      const parsed = parseExplicitFlockSelector(defaultSelector);
+      policy = rawStored?.flocks?.[parsed.flockId] || null;
+    } catch {}
+  }
+  if (!isActivePolicy(policy)) {
+    const activePolicies = Object.values(rawStored?.flocks || {})
+      .filter(isActivePolicy)
+      .sort((a, b) => String(a.flockId).localeCompare(String(b.flockId)));
+    const ownerPolicy = activePolicies.find((p) => !isExplicitOptInFlockPolicy(p));
+    policy = ownerPolicy || activePolicies[0] || null;
+    if (policy) {
+      chosenFlockId = policy.flockId;
+    }
+  }
+  if (policy && isExplicitOptInFlockPolicy(policy)) {
+    return {
+      flockId: policy.flockId,
+      targetSession: `op-responder:${policy.flockUuid || policy.flockId}`,
+    };
+  }
+  return {
+    flockId: cfg?.flockId || (policy && chosenFlockId !== defaultSelector ? chosenFlockId : undefined),
+    targetSession: "latest",
+  };
 }
 
 export function resolveDefaultOperationFlockSelector(cfg, toMachine = "*") {
@@ -5989,7 +6073,11 @@ export function assertVerifiedExecutionAuthorization({
   }
   const localUser = normalizeGitHubUser(localGitHubUser)?.toLowerCase() || null;
   const senderUser = normalizeGitHubUser(senderIdentity.fromGitHubUser)?.toLowerCase() || null;
-  if (flockPolicy.trustTier === "owner" && localUser && senderUser && localUser !== senderUser) {
+  const isOwnerOnlyFlock =
+    flockPolicy.trustTier === "owner" &&
+    !isExplicitOptInFlockPolicy(flockPolicy) &&
+    (!flockPolicy.flockType || ["owner_root", "owner_scope"].includes(flockPolicy.flockType));
+  if (isOwnerOnlyFlock && localUser && senderUser && localUser !== senderUser) {
     const err = new Error(`403 Forbidden: Owner execution requires the verified local GitHub identity`);
     err.code = "OWNER_IDENTITY_MISMATCH";
     err.statusCode = 403;
@@ -6004,6 +6092,8 @@ export function shouldGrantRemoteAllowAll({ senderIdentity, flockPolicy, localGi
     senderIdentity?.senderVerified &&
     !senderIdentity?.isCrossUser &&
     flockPolicy?.trustTier === "owner" &&
+    !isExplicitOptInFlockPolicy(flockPolicy) &&
+    (!flockPolicy?.flockType || ["owner_root", "owner_scope"].includes(flockPolicy.flockType)) &&
     localUser &&
     senderUser === localUser
   );
@@ -6518,9 +6608,10 @@ export function enforceFlockPolicyAndWalls(
     }
   }
 
-  // Wall 3: Role-Bound Trust Tier Enforcement (Never bypassed by same-owner identity on collaborator/guest flocks)
+  // Wall 3: Role-Bound Trust Tier Enforcement (Never bypassed by same-owner identity on collaborator/guest flocks,
+  // and never bypassed by owner trustTier on shared/explicit-opt-in flocks or cross-user senders)
   const { action, params = {} } = req;
-  if (effectiveTrustTier !== "owner") {
+  if (!isBuiltInOwnerFlock || senderIdentity?.isCrossUser) {
     const allowFileTransfer = Boolean(
       flockPolicy.unrestrictedAccess === true || flockPolicy.allowFileTransfer === true
     );
@@ -8848,7 +8939,7 @@ export function resolveLocalProject(projectSelector) {
   );
 }
 
-export function resolveLocalSession(targetSelector) {
+export function resolveLocalSession(targetSelector, { includeAvailableSessions = true } = {}) {
   const sessions = queryLocalSessionsFromDb({ limit: 150 });
   if (sessions.length === 0) {
     throw new Error("No active sessions found in local ~/.copilot/data.db");
@@ -8938,6 +9029,15 @@ export function resolveLocalSession(targetSelector) {
       title: "New session",
       session_type: "general_chat",
     };
+  }
+
+  if (!includeAvailableSessions) {
+    const err = new Error(
+      `Could not resolve local Copilot session matching "${targetSelector}".`
+    );
+    err.code = "SESSION_NOT_FOUND";
+    err.statusCode = 404;
+    throw err;
   }
 
   throw new Error(
@@ -9902,6 +10002,7 @@ export async function injectLocalSessionMessage({
   operationId = null,
   correlationId = null,
   cancelOnTimeout = false,
+  includeAvailableSessions = true,
 }) {
   assertAuthorized();
   const wsInfo = getLocalWsConnectionInfo({ allowStaleDiskFallback: true });
@@ -9913,7 +10014,7 @@ export async function injectLocalSessionMessage({
     );
   }
 
-  const resolved = resolveLocalSession(targetSession);
+  const resolved = resolveLocalSession(targetSession, { includeAvailableSessions });
   const eventsPath = path.join(getCopilotDir(), "session-state", resolved.session_id, "events.jsonl");
   const startByteOffset = fs.existsSync(eventsPath) ? fs.statSync(eventsPath).size : 0;
   const eventReader = createIncrementalEventReader(eventsPath, startByteOffset);
@@ -13106,7 +13207,7 @@ export async function handleRpcAction(cfg, req) {
       }
       const resolved = Array.isArray(cfg?.sessionsOverride)
         ? cfg.sessionsOverride.find((s) => s.session_id === targetSess) || null
-        : resolveLocalSession(targetSess);
+        : resolveLocalSession(targetSess, { includeAvailableSessions: false });
       if (
         !resolved ||
         resolved.session_id !== targetSess ||
@@ -13134,7 +13235,9 @@ export async function handleRpcAction(cfg, req) {
               s.session_id === targetSess ||
               (targetSess === "latest" ? true : String(s.title || "").toLowerCase().includes(targetSess.toLowerCase()))
           ) || null
-        : resolveLocalSession(targetSess);
+        : resolveLocalSession(targetSess, {
+            includeAvailableSessions: !(isRestrictedFlock || senderIdentity?.isCrossUser),
+          });
       if (
         !resolved ||
         (resolved.boundFlockId &&
@@ -13294,6 +13397,31 @@ export async function handleRpcAction(cfg, req) {
 
   if (action === "send_message") {
     ensureBridgeDir();
+    const requestedTarget = String(params.targetSession || "latest").trim() || "latest";
+    const allowSessionListInError = !(isRestrictedFlock || senderIdentity?.isCrossUser);
+    if (flockPolicy?.sharedSnapshots?.[requestedTarget]) {
+      const localSessions = Array.isArray(cfg?.sessionsOverride)
+        ? cfg.sessionsOverride
+        : queryLocalSessionsFromDb({ limit: 150 });
+      const targetIdLower = requestedTarget.toLowerCase();
+      const hasBackingDbSession = localSessions.some(
+        (s) =>
+          String(s?.session_id || "").toLowerCase() === targetIdLower ||
+          (s?.workspace_id && String(s.workspace_id).toLowerCase() === targetIdLower)
+      );
+      const hasBackingEventsFile = fs.existsSync(
+        path.join(getCopilotDir(), "session-state", requestedTarget, "events.jsonl")
+      );
+      if (!hasBackingDbSession && !hasBackingEventsFile) {
+        const err = new Error(
+          `Shared session "${requestedTarget}" in flock "${flockPolicy.flockId}" is a read-only approved snapshot with no backing live local session.`
+        );
+        err.code = "SESSION_SNAPSHOT_ONLY";
+        err.statusCode = 409;
+        throw err;
+      }
+    }
+
     const inboxRecord = {
       id: req.requestId,
       receivedAt: new Date().toISOString(),
@@ -13304,13 +13432,15 @@ export async function handleRpcAction(cfg, req) {
       trustLevel: senderIdentity.trustLevel,
       fromSessionId: params.fromSessionId || null,
       fromSessionName: params.fromSessionName || null,
-      targetSession: params.targetSession || "latest",
+      targetSession: requestedTarget,
       message: params.message,
       mode: params.mode || "immediate",
     };
 
     if (params.dryRun) {
-      const resolved = resolveLocalSession(params.targetSession || "latest");
+      const resolved = resolveLocalSession(requestedTarget, {
+        includeAvailableSessions: allowSessionListInError,
+      });
       return {
         status: "dry_run_verified",
         requestId: req.requestId,
@@ -13551,6 +13681,7 @@ export async function handleRpcAction(cfg, req) {
         operationId,
         correlationId,
         cancelOnTimeout: Boolean(params.cancelOnTimeout),
+        includeAvailableSessions: allowSessionListInError,
         allowAll: shouldGrantRemoteAllowAll({
           senderIdentity,
           flockPolicy,
@@ -20240,6 +20371,8 @@ export async function voteReleaseAcrossFlock(
   const selected = authorizeCallerFlockSelection(cfg, flock || owner);
   const policy = loadLocalFlocksConfig(cfg).flocks?.[selected.flockId];
   if (policy?.trustTier !== "owner" ||
+      isExplicitOptInFlockPolicy(policy) ||
+      (policy.flockType && !["owner_root", "owner_scope"].includes(policy.flockType)) ||
       normalizeGitHubUser(policy.ownerGitHubUser)?.toLowerCase() !== normalizeGitHubUser(cfg.githubUser)?.toLowerCase()) {
     throw Object.assign(new Error("Release voting requires an explicit authorized owner flock"), { code: "RELEASE_REVIEW_FORBIDDEN", statusCode: 403 });
   }
@@ -26299,10 +26432,12 @@ Usage:
   if (command === "self-test") {
     await ensureDaemonStarted(cfg);
     const machines = await discoverMachines(cfg, { includeSelf: true, timeoutMs: 2500 });
+    const selfTestTarget = resolveSelfTestSendTarget(cfg);
     const sessionsResp = await invokeRemoteRpc(cfg, {
       toMachine: cfg.machineId,
       action: "list_sessions",
       params: { limit: 5 },
+      ...(selfTestTarget.flockId ? { flockId: selfTestTarget.flockId } : {}),
       timeoutMs: 6000,
       allowLoopback: true,
     });
@@ -26310,7 +26445,7 @@ Usage:
       toMachine: cfg.machineId,
       action: "send_message",
       params: {
-        targetSession: "latest",
+        targetSession: selfTestTarget.targetSession,
         message: "Self-test over Azure SignalR copilot-flock",
         fromMachine: cfg.machineId,
         fromScope: cfg.scope,
@@ -26319,6 +26454,7 @@ Usage:
         fromSessionName: "Self Test",
         dryRun: true,
       },
+      ...(selfTestTarget.flockId ? { flockId: selfTestTarget.flockId } : {}),
       timeoutMs: 6000,
       allowLoopback: true,
     });

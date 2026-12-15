@@ -721,7 +721,7 @@ test(
   let lagInterval = null;
   const eventTimers = [];
   try {
-    assert.equal(BRIDGE_VERSION, "4.0.0");
+    assert.equal(BRIDGE_VERSION, "4.0.1");
 
     const hugeSessionId = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
     const eventsPath = env.insertSession({

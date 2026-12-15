@@ -41,6 +41,12 @@ import {
   handleRpcAction,
   signRpcRequest,
   ensureTokenLocalTransportCredentials,
+  assertVerifiedExecutionAuthorization,
+  shouldGrantRemoteAllowAll,
+  sanitizeSpecsForFlockPolicy,
+  resolveSelfTestSendTarget,
+  resolveLocalSession,
+  voteReleaseAcrossFlock,
 } from "../flock.mjs";
 
 function mkTemp(t, prefix = "flock40-") {
@@ -50,7 +56,7 @@ function mkTemp(t, prefix = "flock40-") {
 }
 
 test("4.0 version and protocol compatibility constants", () => {
-  assert.equal(BRIDGE_VERSION, "4.0.0");
+  assert.equal(BRIDGE_VERSION, "4.0.1");
   assert.equal(FLOCK_PROTOCOL_VERSION, 40);
   assert.equal(MIN_COMPATIBLE_PROTOCOL_VERSION, 36);
 });
@@ -603,3 +609,447 @@ test("F4-01 & F4-02: ensureTokenLocalTransportCredentials hot-adopts fresh disk 
   assert.equal(cfg2.unconfigured, false);
   assert.equal(cfg2.clientToken, "synced-fresh-token");
 });
+
+test("v4.0.1: collaborator -> owner send_message on shared flock succeeds while Wall 3 blocks mutating RPCs and owner-only flocks still fail closed", async (t) => {
+  const dir = mkTemp(t, "flock401-collab-");
+  const flocksPath = path.join(dir, "flocks.json");
+  const collabKeys = crypto.generateKeyPairSync("ed25519", {
+    publicKeyEncoding: { type: "spki", format: "pem" },
+    privateKeyEncoding: { type: "pkcs8", format: "pem" },
+  });
+  const sharedSid = "11111111-2222-3333-4444-555555555555";
+  const sharedFlock = {
+    flockId: "erjadi/kaggle-ple",
+    flockUuid: "uuid-kaggle-ple",
+    flockType: "shared",
+    trustTier: "owner",
+    ownerGitHubUser: "erjadi",
+    sessionVisibility: "explicit_opt_in_only",
+    sharedSessionIds: [sharedSid],
+    sharedSnapshots: {},
+    members: [
+      { machineId: "DESKTOP-2R3PAUG", githubUser: "erjadi", role: "owner", trustTier: "owner" },
+      {
+        machineId: "DESKTOP-HNNVR3D",
+        githubUser: "renepajta",
+        role: "collaborator",
+        trustTier: "collaborator",
+        publicKey: collabKeys.publicKey,
+      },
+    ],
+  };
+  fs.writeFileSync(
+    flocksPath,
+    JSON.stringify({
+      flocks: {
+        "erjadi/kaggle-ple": sharedFlock,
+      },
+    }),
+    "utf8"
+  );
+
+  const ownerCfg = {
+    machineId: "DESKTOP-2R3PAUG",
+    scope: "work",
+    githubUser: "erjadi",
+    flocksConfigPath: flocksPath,
+    peerPublicKeys: { "DESKTOP-HNNVR3D": collabKeys.publicKey },
+    sessionsOverride: [
+      { session_id: sharedSid, title: "Shared PLE Dispatch", is_running: false },
+      { session_id: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", title: "Private Unshared Secret", is_running: false },
+    ],
+  };
+
+  const makeSignedReq = (action, params) => {
+    const requestId = crypto.randomUUID();
+    const sentAt = new Date().toISOString();
+    const auth = signRpcRequest({
+      requestId,
+      sentAt,
+      fromMachine: "DESKTOP-HNNVR3D",
+      toMachine: "DESKTOP-2R3PAUG",
+      action,
+      params,
+      identity: {
+        machineId: "DESKTOP-HNNVR3D",
+        githubUser: "renepajta",
+        publicKey: collabKeys.publicKey,
+        privateKey: collabKeys.privateKey,
+      },
+    });
+    return {
+      requestId,
+      sentAt,
+      fromMachine: "DESKTOP-HNNVR3D",
+      toMachine: "DESKTOP-2R3PAUG",
+      flockId: "erjadi/kaggle-ple",
+      flock: "erjadi/kaggle-ple",
+      action,
+      params,
+      auth,
+    };
+  };
+
+  // 1) Collaborator -> Owner send_message to explicitly shared session succeeds (no OWNER_IDENTITY_MISMATCH)
+  const okRes = await handleRpcAction(
+    ownerCfg,
+    makeSignedReq("send_message", {
+      flock: "erjadi/kaggle-ple",
+      targetSession: sharedSid,
+      message: "Hello from Rene",
+      fromMachine: "DESKTOP-HNNVR3D",
+      fromGitHubUser: "renepajta",
+      dryRun: true,
+    })
+  );
+  assert.equal(okRes.status, "dry_run_verified");
+  assert.equal(okRes.targetSessionId, sharedSid);
+
+  // 2) Collaborator -> Owner send_message to unshared "latest" still fails with SESSION_NOT_SHARED
+  await assert.rejects(
+    () =>
+      handleRpcAction(
+        ownerCfg,
+        makeSignedReq("send_message", {
+          flock: "erjadi/kaggle-ple",
+          targetSession: "latest",
+          message: "Should be denied",
+          fromMachine: "DESKTOP-HNNVR3D",
+          fromGitHubUser: "renepajta",
+          dryRun: true,
+        })
+      ),
+    (err) => err.code === "SESSION_NOT_SHARED" && err.statusCode === 403
+  );
+
+  // 3) Wall 3 blocks ALL mutating RPCs from collaborator on shared flock even though owner's local trustTier === "owner"
+  for (const [action, params] of [
+    ["create_session", { flock: "erjadi/kaggle-ple", title: "Evil", fromGitHubUser: "renepajta" }],
+    ["self_update", { flock: "erjadi/kaggle-ple", fromGitHubUser: "renepajta" }],
+    ["send_file_chunk", { flock: "erjadi/kaggle-ple", fromGitHubUser: "renepajta" }],
+    ["acquire_lock", { flock: "erjadi/kaggle-ple", resource: "repo", fromGitHubUser: "renepajta" }],
+    ["send_message", { flock: "erjadi/kaggle-ple", targetSession: sharedSid, delegate: true, message: "x", fromGitHubUser: "renepajta" }],
+  ]) {
+    await assert.rejects(
+      () => handleRpcAction(ownerCfg, makeSignedReq(action, params)),
+      (err) => err.code === "FLOCK_MUTATION_FORBIDDEN" && err.statusCode === 403,
+      `Expected FLOCK_MUTATION_FORBIDDEN for ${action}`
+    );
+  }
+
+  // 4) Owner-only flock still enforces OWNER_IDENTITY_MISMATCH
+  assert.throws(
+    () =>
+      assertVerifiedExecutionAuthorization({
+        action: "send_message",
+        senderIdentity: { senderVerified: true, isCrossUser: true, fromGitHubUser: "renepajta" },
+        hasExplicitFlock: true,
+        flockPolicy: { flockId: "erjadi", flockType: "owner_root", trustTier: "owner", sessionVisibility: "all" },
+        localGitHubUser: "erjadi",
+      }),
+    (err) => err.code === "OWNER_IDENTITY_MISMATCH"
+  );
+
+  // 5) shouldGrantRemoteAllowAll stays false on shared flocks (even same-owner) and true only on built-in owner flocks
+  assert.equal(
+    shouldGrantRemoteAllowAll({
+      senderIdentity: { senderVerified: true, isCrossUser: false, fromGitHubUser: "erjadi" },
+      flockPolicy: sharedFlock,
+      localGitHubUser: "erjadi",
+    }),
+    false
+  );
+  assert.equal(
+    shouldGrantRemoteAllowAll({
+      senderIdentity: { senderVerified: true, isCrossUser: true, fromGitHubUser: "renepajta" },
+      flockPolicy: sharedFlock,
+      localGitHubUser: "erjadi",
+    }),
+    false
+  );
+  assert.equal(
+    shouldGrantRemoteAllowAll({
+      senderIdentity: { senderVerified: true, isCrossUser: false, fromGitHubUser: "erjadi" },
+      flockPolicy: { flockId: "erjadi/work", flockType: "owner_scope", trustTier: "owner", sessionVisibility: "all" },
+      localGitHubUser: "erjadi",
+    }),
+    true
+  );
+
+  // 6) sanitizeSpecsForFlockPolicy treats owner-tier shared flocks as restricted (summary, not full)
+  const sanitized = sanitizeSpecsForFlockPolicy(
+    {
+      model: "Workstation",
+      os: "Windows 11",
+      hostname: "PRIVATE-HOST",
+      ipAddresses: ["10.0.0.1"],
+      disks: [{ mount: "C:", freeGb: 500 }],
+    },
+    sharedFlock,
+    { isCrossUser: false }
+  );
+  assert.equal(sanitized.hostname, undefined);
+  assert.equal(sanitized.ipAddresses, undefined);
+
+  // 7) voteReleaseAcrossFlock rejects shared flocks even when local trustTier === "owner"
+  await assert.rejects(
+    () => voteReleaseAcrossFlock(ownerCfg, { flock: "erjadi/kaggle-ple" }),
+    (err) => err.code === "RELEASE_REVIEW_FORBIDDEN"
+  );
+});
+
+test("v4.0.1: collaborator-only self-test targets op-responder and succeeds with zero shared sessions", async (t) => {
+  const dir = mkTemp(t, "flock401-selftest-");
+  const flocksPath = path.join(dir, "flocks.json");
+  const collabKeys = crypto.generateKeyPairSync("ed25519", {
+    publicKeyEncoding: { type: "spki", format: "pem" },
+    privateKeyEncoding: { type: "pkcs8", format: "pem" },
+  });
+
+  // Single collaborator flock with ZERO shared sessions (René's DESKTOP-HNNVR3D scenario)
+  fs.writeFileSync(
+    flocksPath,
+    JSON.stringify({
+      flocks: {
+        "erjadi/kaggle-ple": {
+          flockId: "erjadi/kaggle-ple",
+          flockUuid: "uuid-kaggle-ple",
+          flockType: "shared",
+          trustTier: "collaborator",
+          ownerGitHubUser: "erjadi",
+          sessionVisibility: "explicit_opt_in_only",
+          sharedSessionIds: [],
+          sharedSnapshots: {},
+          members: [
+            {
+              machineId: "DESKTOP-HNNVR3D",
+              githubUser: "renepajta",
+              role: "collaborator",
+              trustTier: "collaborator",
+              publicKey: collabKeys.publicKey,
+            },
+          ],
+        },
+      },
+    }),
+    "utf8"
+  );
+
+  const collabCfg = {
+    machineId: "DESKTOP-HNNVR3D",
+    scope: "work",
+    githubUser: "renepajta",
+    flocksConfigPath: flocksPath,
+    peerPublicKeys: { "DESKTOP-HNNVR3D": collabKeys.publicKey },
+    identity: {
+      machineId: "DESKTOP-HNNVR3D",
+      githubUser: "renepajta",
+      publicKey: collabKeys.publicKey,
+      privateKey: collabKeys.privateKey,
+    },
+  };
+
+  const target = resolveSelfTestSendTarget(collabCfg);
+  assert.equal(target.flockId, "erjadi/kaggle-ple");
+  assert.equal(target.targetSession, "op-responder:uuid-kaggle-ple");
+
+  const makeLoopbackReq = (action, params) => {
+    const requestId = crypto.randomUUID();
+    const sentAt = new Date().toISOString();
+    const auth = signRpcRequest({
+      requestId,
+      sentAt,
+      fromMachine: "DESKTOP-HNNVR3D",
+      toMachine: "DESKTOP-HNNVR3D",
+      action,
+      params,
+      identity: collabCfg.identity,
+    });
+    return {
+      requestId,
+      sentAt,
+      fromMachine: "DESKTOP-HNNVR3D",
+      toMachine: "DESKTOP-HNNVR3D",
+      flockId: target.flockId,
+      flock: target.flockId,
+      action,
+      params,
+      auth,
+    };
+  };
+
+  const listRes = await handleRpcAction(
+    collabCfg,
+    makeLoopbackReq("list_sessions", { limit: 5, flock: target.flockId })
+  );
+  assert.equal(listRes.flockId, "erjadi/kaggle-ple");
+  assert.equal(listRes.count, 0);
+  assert.equal(listRes.operationalEndpoint.session_id, "op-responder:uuid-kaggle-ple");
+
+  const sendRes = await handleRpcAction(
+    collabCfg,
+    makeLoopbackReq("send_message", {
+      flock: target.flockId,
+      targetSession: target.targetSession,
+      message: "Self-test over Azure SignalR copilot-flock",
+      fromMachine: "DESKTOP-HNNVR3D",
+      fromScope: "work",
+      fromGitHubUser: "renepajta",
+      fromSessionId: "self-test",
+      fromSessionName: "Self Test",
+      dryRun: true,
+    })
+  );
+  assert.equal(sendRes.status, "replied");
+  assert.equal(sendRes.passed, true);
+  assert.equal(sendRes.toolFree, true);
+
+  // Multi-flock collaborator-only machine (2 external flocks, 0 owner flocks) also resolves cleanly
+  fs.writeFileSync(
+    flocksPath,
+    JSON.stringify({
+      flocks: {
+        "erjadi/kaggle-ple": {
+          flockId: "erjadi/kaggle-ple",
+          flockUuid: "uuid-kaggle-ple",
+          flockType: "shared",
+          trustTier: "collaborator",
+          ownerGitHubUser: "erjadi",
+          sessionVisibility: "explicit_opt_in_only",
+          members: [{ machineId: "DESKTOP-HNNVR3D", githubUser: "renepajta", role: "collaborator" }],
+        },
+        "alice/team": {
+          flockId: "alice/team",
+          flockUuid: "uuid-alice-team",
+          flockType: "shared",
+          trustTier: "collaborator",
+          ownerGitHubUser: "alice",
+          sessionVisibility: "explicit_opt_in_only",
+          members: [{ machineId: "DESKTOP-HNNVR3D", githubUser: "renepajta", role: "collaborator" }],
+        },
+      },
+    }),
+    "utf8"
+  );
+  const multiTarget = resolveSelfTestSendTarget(collabCfg);
+  assert.equal(multiTarget.flockId, "alice/team");
+  assert.equal(multiTarget.targetSession, "op-responder:uuid-alice-team");
+});
+
+test("v4.0.1: snapshot-only shared session returns SESSION_SNAPSHOT_ONLY and never leaks unshared local session titles/UUIDs", async (t) => {
+  const dir = mkTemp(t, "flock401-snap-");
+  const flocksPath = path.join(dir, "flocks.json");
+  const callerKeys = crypto.generateKeyPairSync("ed25519", {
+    publicKeyEncoding: { type: "spki", format: "pem" },
+    privateKeyEncoding: { type: "pkcs8", format: "pem" },
+  });
+  const snapshotId = "b4f10c92-2026-4e16-9a77-plecollab0001";
+  const secretTitle = "TOP_SECRET_UNSHARED_SESSION_TITLE";
+  const secretId = "99999999-8888-7777-6666-555555555555";
+
+  fs.writeFileSync(
+    flocksPath,
+    JSON.stringify({
+      flocks: {
+        "erjadi/kaggle-ple": {
+          flockId: "erjadi/kaggle-ple",
+          flockUuid: "uuid-kaggle-ple",
+          flockType: "shared",
+          trustTier: "collaborator",
+          ownerGitHubUser: "erjadi",
+          sessionVisibility: "explicit_opt_in_only",
+          sharedSessionIds: [snapshotId],
+          sharedSnapshots: {
+            [snapshotId]: {
+              sessionId: snapshotId,
+              title: "Kaggle PLE Snapshot",
+              mode: "approved-snapshot",
+              summarySnapshot: "Static approved summary",
+              sharedAt: new Date().toISOString(),
+            },
+          },
+          members: [
+            {
+              machineId: "DESKTOP-2R3PAUG",
+              githubUser: "erjadi",
+              role: "owner",
+              trustTier: "owner",
+              publicKey: callerKeys.publicKey,
+            },
+            { machineId: "ple-ghcp-runner", githubUser: "renepajta", role: "collaborator", trustTier: "collaborator" },
+          ],
+        },
+      },
+    }),
+    "utf8"
+  );
+
+  const runnerCfg = {
+    machineId: "ple-ghcp-runner",
+    scope: "work",
+    githubUser: "renepajta",
+    flocksConfigPath: flocksPath,
+    peerPublicKeys: { "DESKTOP-2R3PAUG": callerKeys.publicKey },
+    sessionsOverride: [{ session_id: secretId, title: secretTitle, is_running: false }],
+  };
+
+  const requestId = crypto.randomUUID();
+  const sentAt = new Date().toISOString();
+  const params = {
+    flock: "erjadi/kaggle-ple",
+    targetSession: snapshotId,
+    message: "Ping snapshot",
+    fromMachine: "DESKTOP-2R3PAUG",
+    fromGitHubUser: "erjadi",
+    dryRun: true,
+  };
+  const auth = signRpcRequest({
+    requestId,
+    sentAt,
+    fromMachine: "DESKTOP-2R3PAUG",
+    toMachine: "ple-ghcp-runner",
+    action: "send_message",
+    params,
+    identity: {
+      machineId: "DESKTOP-2R3PAUG",
+      githubUser: "erjadi",
+      publicKey: callerKeys.publicKey,
+      privateKey: callerKeys.privateKey,
+    },
+  });
+
+  await assert.rejects(
+    () =>
+      handleRpcAction(runnerCfg, {
+        requestId,
+        sentAt,
+        fromMachine: "DESKTOP-2R3PAUG",
+        toMachine: "ple-ghcp-runner",
+        flockId: "erjadi/kaggle-ple",
+        flock: "erjadi/kaggle-ple",
+        action: "send_message",
+        params,
+        auth,
+      }),
+    (err) => {
+      assert.equal(err.code, "SESSION_SNAPSHOT_ONLY");
+      assert.equal(err.statusCode, 409);
+      assert.equal(err.message.includes("Available recent sessions"), false);
+      assert.equal(err.message.includes(secretTitle), false);
+      assert.equal(err.message.includes(secretId), false);
+      return true;
+    }
+  );
+
+  // Also verify resolveLocalSession with includeAvailableSessions: false never leaks session lists
+  assert.throws(
+    () => resolveLocalSession("definitely-missing-session-id-9999", { includeAvailableSessions: false }),
+    (err) => {
+      assert.equal(err.code, "SESSION_NOT_FOUND");
+      assert.equal(err.statusCode, 404);
+      assert.equal(err.message.includes("Available recent sessions"), false);
+      return true;
+    }
+  );
+});
+

@@ -2959,7 +2959,7 @@ export function createBootstrapServer({
     sendJson(res, 200, {
       ok: true,
       service: "copilot-flock-bootstrap",
-      version: "4.0.0",
+      version: "4.0.1",
       allowedRepo: ALLOWED_REPO,
       hub: DEFAULT_HUB,
       serviceBusNamespace: SERVICEBUS_NAMESPACE,
@@ -2997,7 +2997,7 @@ export function createBootstrapServer({
     if (subPath === "/capabilities" && req.method === "GET") {
       sendJson(res, 200, {
         ok: true,
-        version: "4.0.0",
+        version: "4.0.1",
         correlationId,
         capabilities: {
           rosterSync: true,

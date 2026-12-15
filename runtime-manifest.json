@@ -1,7 +1,7 @@
 {
   "type": "copilot-flock-runtime-manifest-v1",
   "schema": 1,
-  "version": "4.0.0",
+  "version": "4.0.1",
   "entrypoints": [
     "flock.mjs",
     "bridge.mjs"
@@ -9,7 +9,7 @@
   "files": {
     "bridge.mjs": {
       "role": "entrypoint",
-      "sha256": "0874588656b6caf39f6eaefd54b10195a65fb74981a276505d909dc785b92402",
+      "sha256": "9f228244f49f240aa30ec0332a82f210cbc0f75ca4bda22dd3a6c90fe07ba7d6",
       "imports": [
         "./flock-broker-free.mjs",
         "./flock-lifecycle.mjs",
@@ -38,7 +38,7 @@
     },
     "flock-lifecycle.mjs": {
       "role": "companion",
-      "sha256": "62b9767b6434794e1d70cc7358edba06ede739088d8b6be633c1e1d5b8477bb0",
+      "sha256": "44f9aa3c900acd6fe65a395a7376514e7f26bde21d390cc531e60a4a1e480ad8",
       "imports": [
         "./flock-membership.mjs"
       ]
@@ -74,7 +74,7 @@
     },
     "flock.mjs": {
       "role": "entrypoint",
-      "sha256": "0874588656b6caf39f6eaefd54b10195a65fb74981a276505d909dc785b92402",
+      "sha256": "9f228244f49f240aa30ec0332a82f210cbc0f75ca4bda22dd3a6c90fe07ba7d6",
       "imports": [
         "./flock-broker-free.mjs",
         "./flock-lifecycle.mjs",
@@ -85,5 +85,5 @@
       ]
     }
   },
-  "manifestDigest": "755903a6544af5e407b3c3f16a171cf98de7d53dd784b0e49406bbcf88316ad6"
+  "manifestDigest": "93c2fe23da14eec2a39df4e33707e5bfa5111392211db4a8da33dcf1414688f8"
 }
